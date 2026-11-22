@@ -24,16 +24,21 @@ Status: 2026-11-21. Facts come from the repository files. Items marked "not veri
 | `src/maglevclosedloop/` | Python adapter: config, plant arrays from MagLevSim, ctypes binding (`native.py`), wiring, simulator loop. |
 | `run.py` | Entry point. Edit `CONFIG` (a `ClosedLoopConfig`), then run it. Prints per-axis errors. |
 | `tests/test_stages.py` | All tests (through `native.py`): filters, actuation limits, anti-windup, IMC gains, Kalman bandwidth, estimators on a grid, oracle hover. |
+| `checkpoints/logmlp_seed42.pt` | Neural estimator (log MLP, 2048-2048-1024, epoch 1000, run `final_logmlp_..._seed42_1m`). |
+| `docs/notes/` | Discussion notes (currently the Euler-angle issue in MagLevSim). |
+
+The repository holds only the C++ library and the Python adapter (with its tests and `run.py`).
+The Python development scripts and their data were removed. They stay in the history at commit `579d43c`
+(restore with `git checkout 579d43c -- scripts data`):
+
+| Removed path | Content |
+|---|---|
 | `scripts/tune_controller.py` | Chooses the IMC lambda per axis group by closed-loop simulation. |
 | `scripts/slim_checkpoint.py` | Reduces a training checkpoint from MagLevPoseEstimation to the inference part. |
 | `scripts/generate_filter_dataset.py` | Records closed-loop runs (scenarios `hover`, `xy_small`, `xy_large`, `yaw_mixed`, `z_tilt`) to `data/filter_fit/*.npz`. |
 | `scripts/generate_open_loop_dataset.py` | Runs the estimator on open-loop trajectories of MagLevPoseEstimation. Same schema. |
 | `scripts/fit_filter_noise.py` | Fits Kalman Q and R offline on `data/filter_fit`. Writes `fit_<estimator>.json`. |
 | `scripts/compare_filter_q.py` | Closed-loop check of Q candidates. Same scenarios and seed; only Q differs. |
-| `checkpoints/logmlp_seed42.pt` | Neural estimator (log MLP, 2048-2048-1024, epoch 1000, run `final_logmlp_..._seed42_1m`). |
-| `docs/notes/` | Discussion notes (currently the Euler-angle issue in MagLevSim). |
-
-The four `scripts/` files for the filter fit and `data/` are untracked at the time of writing.
 
 ## Run and check
 
@@ -53,7 +58,7 @@ The simulator dominates the run time (about 50 ms per cycle on CUDA).
 
 ## Decisions and the reasons for them
 
-- **Control logic in C++, Python only as adapter.** The same stage code must run on the real system. `cpp/` has no third-party dependencies (C++20 standard library only), so it can move to another host. Python keeps the simulator, the user-facing config, and the scripts.
+- **Control logic in C++, Python only as adapter.** The same stage code must run on the real system. `cpp/` has no third-party dependencies (C++20 standard library only), so it can move to another host. Python keeps only the adapter: simulator loop, user-facing config, binding, and its tests. Development scripts belong in other repositories.
 - **C interface with ctypes, not pybind11.** The venv Python is an MSVC build and only MinGW GCC is installed; a ctypes DLL with an `extern "C"` interface works with any compiler (as `cpp/` in MagLevPoseEstimation). The C interface is also usable by hosts that cannot link C++.
 - **Values only in Python.** The C++ config structs have no defaults, so the numbers exist once (`config.py`). For the hardware they must be passed in (open point 6).
 - **Port checked against the Python version.** Before the port, all stages and 400-cycle closed loops (Gauss-Newton, neural, oracle) were recorded. The C++ stages agree to round-off (Gauss-Newton and oracle loop: 1e-13 mm; neural: 5e-5 mm, float32 summation order). `run.py` gives the same tracking errors as before.
@@ -76,10 +81,10 @@ The simulator dominates the run time (about 50 ms per cycle on CUDA).
 - Indentation is 2 spaces, line length 120 (Ruff).
 - Commit messages are plain English, one imperative line. No Claude author or co-author line.
 
-## Filter-noise fitting (work in progress)
+## Filter-noise fitting (paused, scripts removed)
 
 Goal: find out whether an offline fit of Kalman Q and R can replace the bandwidth rule.
-Data are in `data/filter_fit/` (two seeds per scenario for the neural estimator, plus four open-loop trajectories and `fit_neural.json`).
+Data were in `data/filter_fit/` at commit `579d43c` (two seeds per scenario for the neural estimator, plus four open-loop trajectories and `fit_neural.json`).
 Facts from `fit_neural.json`:
 
 - R (measurement std at hover) is about 1.3e-5 m for x and y, 0.9e-5 m for z, and 2.4e-4 to 3.1e-4 rad for the angles.
@@ -87,7 +92,7 @@ Facts from `fit_neural.json`:
 - The true jerk in closed loop is much larger than in open loop (x: 6e3 vs 1e-5). Closed loop moves in steps, so the white-jerk model fits badly.
 
 Interpretation (not verified): the open-loop Q is not usable in closed loop, which agrees with the bandwidth rule.
-The tracked decision is still the bandwidth rule. No result from `compare_filter_q.py` is recorded in the repository yet.
+The tracked decision is still the bandwidth rule. No result from `compare_filter_q.py` was recorded.
 
 ## Open points
 

@@ -155,7 +155,7 @@ The cascade uses the IMC method of MagLevWhiteBox (`ImcPidTuning`, PT1 case), wi
 
 With the MagLevWhiteBox lambdas (4.8 ms xy, 0.9 ms tilt, 0.19 ms yaw) the formulas give its gains (test). Those lambdas suit the noise-free plant; with Hall noise the yaw loop (lambda below the 0.25 ms sample time) and the tilt loop amplify the velocity noise until the coils saturate.
 
-`scripts/tune_controller.py` therefore chooses lambda per axis group (xy, z, tilt, yaw) by closed-loop simulation: neural estimator, Kalman filter (Q from the bandwidth rule), 4 counts Hall noise, default scenario (hover, then 2 mm x step). A candidate is feasible when no requested coil command exceeds the MagLevSim limit (19000 increments); the smallest RMS tracking error among feasible candidates wins. Result: lambda = 5 ms (xy, tilt, yaw) and 2 ms (z). For xy the coil limit is the binding constraint.
+`scripts/tune_controller.py` (removed; in the history at commit `579d43c`) chose lambda per axis group (xy, z, tilt, yaw) by closed-loop simulation: neural estimator, Kalman filter (Q from the bandwidth rule), 4 counts Hall noise, default scenario (hover, then 2 mm x step). A candidate is feasible when no requested coil command exceeds the MagLevSim limit (19000 increments); the smallest RMS tracking error among feasible candidates wins. Result: lambda = 5 ms (xy, tilt, yaw) and 2 ms (z). For xy the coil limit is the binding constraint.
 
 `controller_tuning=None` uses the explicit `CascadedPidConfig` gains (MagLevWhiteBox values) instead.
 
@@ -182,7 +182,7 @@ flowchart LR
 
 `native.NeuralPoseEstimator.from_checkpoint` reads the checkpoint in Python and hands the weights to C++. In C++, construct `NeuralPoseEstimator(plant, network, normalization, decoder)` directly.
 
-Checkpoints live in `checkpoints/`. `scripts/slim_checkpoint.py` reduces a training checkpoint from MagLevPoseEstimation to the inference part and keeps the run name for provenance.
+Checkpoints live in `checkpoints/`. `scripts/slim_checkpoint.py` (removed; in the history at commit `579d43c`) reduced a training checkpoint from MagLevPoseEstimation to the inference part and kept the run name for provenance.
 `checkpoints/logmlp_seed42.pt` is run `final_logmlp_mlp_2048-2048-1024_lr1e-4_cosine1000_seed42_1m` (best model, epoch 1000).
 
 A neural estimator inside a Kalman filter is the combination `estimator="neural"` and `motion_filter="kalman"`; the filter then uses `NeuralConfig.kalman`.
@@ -283,7 +283,7 @@ The composition root (the place that builds the objects) is outside the library:
 ### Python adapter
 
 `native.py` has one Python class per C++ stage with the same name and methods (torch tensors in and out). It calls the C interface `c_api.h` through ctypes. Each Python object owns one C++ object; the Python `ControlLoop` keeps its stages alive, because the C++ loop does not own them.
-`ClosedLoop` (`loop.py`) holds the stage objects and injects them into a new `ControlLoop` in `run`, so a script can exchange a stage before a run (as `scripts/tune_controller.py` does).
+`ClosedLoop` (`loop.py`) holds the stage objects and injects them into a new `ControlLoop` in `run`, so a stage can be exchanged before a run.
 
 ## One control cycle (250 µs)
 

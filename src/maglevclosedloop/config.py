@@ -80,7 +80,7 @@ class ImcTuningConfig:
   The position loop is `position_to_velocity_ratio` times slower (MagLevWhiteBox: 25 ms / 5 ms).
   """
 
-  # From scripts/tune_controller.py (neural estimator, Kalman filter, 4 counts Hall noise, default scenario).
+  # From scripts/tune_controller.py at commit 579d43c (neural estimator, Kalman filter, 4 counts Hall noise, default scenario).
   lambda_velocity_s: Axes = (5e-3, 5e-3, 2e-3, 5e-3, 5e-3, 5e-3)
   position_to_velocity_ratio: float = 5.0
 

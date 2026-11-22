@@ -306,7 +306,7 @@ class NeuralPoseEstimator(_Estimator):
 
   @classmethod
   def from_checkpoint(cls, plant: SimConfig, path: str | Path) -> "NeuralPoseEstimator":
-    """Read a checkpoint made by `scripts/slim_checkpoint.py`. Only the plain MLP with a dual linear head is ported."""
+    """Read a slim checkpoint (inference part only, see `docs/architecture.md`). Only the plain MLP with a dual linear head is ported."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model, weights = checkpoint["model"], checkpoint["state_dict"]
     supported = (
