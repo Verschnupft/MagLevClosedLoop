@@ -1,0 +1,100 @@
+#include "maglevcontrol/plant.hpp"
+
+#include <cmath>
+#include <limits>
+#include <map>
+#include <stdexcept>
+#include <utility>
+
+namespace maglevcontrol {
+namespace {
+
+constexpr double kLatticePitchMm = 24.0;
+constexpr double kKeyPitchMm = 12.0;  // half the lattice pitch: every sensor lies on this grid
+constexpr double kWindowCenterMm = 120.0;
+constexpr int kShiftsPerTile = 10;  // 240 mm / 24 mm
+
+using Key = std::pair<long long, long long>;
+
+Key lattice_key(double x_mm, double y_mm) {
+  return {std::llround(x_mm / kKeyPitchMm), std::llround(y_mm / kKeyPitchMm)};
+}
+
+}  // namespace
+
+void PlantModel::validate() const {
+  const std::size_t tiles = tile_count();
+  if (grid_rows < 1 || grid_cols < 1) throw std::invalid_argument("grid must have at least one tile");
+  if (sensor_positions_m.size() != tiles * kSensorsPerTile) throw std::invalid_argument("expected 50 sensors per tile");
+  if (coil_centers_m.size() != tiles * kCoilsPerTile || coil_is_x.size() != tiles * kCoilsPerTile)
+    throw std::invalid_argument("expected 24 coils per tile");
+  if (magnets.empty()) throw std::invalid_argument("mover has no magnets");
+  if (!(dt_s > 0.0)) throw std::invalid_argument("dt_s must be positive");
+}
+
+Vec2 global_xy_to_world_m(const PlantModel& plant, double x_mm, double y_mm) {
+  return {x_mm / 1000.0 - plant.array_width_m() / 2.0, y_mm / 1000.0 - plant.array_height_m() / 2.0};
+}
+
+SensorWindow::SensorWindow(const PlantModel& plant)
+    : shifts_x_((plant.grid_cols - 1) * kShiftsPerTile), shifts_y_((plant.grid_rows - 1) * kShiftsPerTile) {
+  plant.validate();
+  const double half_x_mm = plant.array_width_m() * 500.0, half_y_mm = plant.array_height_m() * 500.0;
+  const double tile_mm = plant.tile_size_m * 1000.0;
+  std::map<Key, std::size_t> index_of;
+  for (std::size_t i = 0; i < plant.sensor_positions_m.size(); ++i) {
+    const auto& p = plant.sensor_positions_m[i];
+    index_of[lattice_key(p[0] * 1000.0 + half_x_mm, p[1] * 1000.0 + half_y_mm)] = i;
+  }
+
+  // The lower-left tile defines the window layout and order (shift 0, 0).
+  std::array<Key, kSensorsPerTile> base{};
+  bool found = false;
+  for (std::size_t tile = 0; tile < plant.tile_count() && !found; ++tile) {
+    found = true;
+    for (std::size_t s = 0; s < kSensorsPerTile; ++s) {
+      const auto& p = plant.sensor_positions_m[tile * kSensorsPerTile + s];
+      const double x_mm = p[0] * 1000.0 + half_x_mm, y_mm = p[1] * 1000.0 + half_y_mm;
+      found = found && x_mm > 0.0 && x_mm < tile_mm && y_mm > 0.0 && y_mm < tile_mm;
+      base[s] = lattice_key(x_mm, y_mm);
+    }
+  }
+  if (!found) throw std::invalid_argument("no tile at the lower-left array corner");
+
+  indices_.resize(static_cast<std::size_t>(shifts_x_ + 1) * static_cast<std::size_t>(shifts_y_ + 1));
+  for (int b = 0; b <= shifts_y_; ++b) {
+    for (int a = 0; a <= shifts_x_; ++a) {
+      if ((a + b) % 2 == 1) continue;
+      auto& window = indices_[static_cast<std::size_t>(b) * (shifts_x_ + 1) + a];
+      for (std::size_t s = 0; s < kSensorsPerTile; ++s) {
+        const auto it = index_of.find({base[s].first + 2 * a, base[s].second + 2 * b});
+        if (it == index_of.end()) throw std::invalid_argument("sensor lattice does not repeat across tiles");
+        window[s] = it->second;
+      }
+    }
+  }
+}
+
+SensorWindow::Selection SensorWindow::select(double x_mm, double y_mm) const {
+  const double upper[2] = {static_cast<double>(shifts_x_), static_cast<double>(shifts_y_)};
+  const double target[2] = {std::min(std::max((x_mm - kWindowCenterMm) / kLatticePitchMm, 0.0), upper[0]),
+                            std::min(std::max((y_mm - kWindowCenterMm) / kLatticePitchMm, 0.0), upper[1])};
+  constexpr int kCorners[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+  double best_distance = std::numeric_limits<double>::infinity();
+  int best[2] = {0, 0};
+  for (const auto& corner : kCorners) {
+    const int a = static_cast<int>(std::min(std::floor(target[0]) + corner[0], upper[0]));
+    const int b = static_cast<int>(std::min(std::floor(target[1]) + corner[1], upper[1]));
+    if ((a + b) % 2 == 1) continue;
+    const double distance = std::hypot(a - target[0], b - target[1]);
+    if (distance < best_distance) {
+      best_distance = distance;
+      best[0] = a;
+      best[1] = b;
+    }
+  }
+  return {{best[0] * kLatticePitchMm, best[1] * kLatticePitchMm},
+          indices_[static_cast<std::size_t>(best[1]) * (shifts_x_ + 1) + best[0]]};
+}
+
+}  // namespace maglevcontrol

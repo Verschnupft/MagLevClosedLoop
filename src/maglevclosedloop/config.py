@@ -1,4 +1,7 @@
-"""Configuration. `ClosedLoopConfig` is the single entry point; `factory.py` distributes its values to the stages."""
+"""Configuration. `ClosedLoopConfig` is the single entry point; `factory.py` distributes its values to the stages.
+
+The stages are C++ (`cpp/`); their parameter structs are in `cpp/include/maglevcontrol/config.hpp`.
+"""
 
 import math
 from dataclasses import dataclass, field
@@ -19,7 +22,7 @@ class KalmanConfig:
   """
 
   motion_model: str = "ca"  # "cv" (constant velocity) or "ca" (constant acceleration)
-  # Q from the controller (filtering/bandwidth.py): filter bandwidth = factor x velocity-loop bandwidth.
+  # Q from the controller (cpp/src/filtering/bandwidth.cpp): filter bandwidth = factor x velocity-loop bandwidth.
   # None uses process_psd below, which is tuned for open-loop estimation and lags too much in the closed loop.
   bandwidth_factor: float | None = 5.0
   process_psd: Axes = (0.0031622776601683794,) * 2 + (3.16227766016838e-05,) + (0.00963284861489642,) * 2 + (2.46740110027234,)
@@ -35,7 +38,6 @@ class KalmanConfig:
 class GaussNewtonConfig:
   max_iterations: int = 1  # 1: one first-order step per cycle, as cpp_parallel_taylor_1 in MagLevPoseEstimation
   step_tolerance: float = 1e-10  # norm of the pose update in m and rad; ends the iteration early
-  cuda_graph: bool = True  # replay the linearization as a CUDA graph when CUDA is available
   kalman: KalmanConfig = field(default_factory=KalmanConfig)
 
 
@@ -73,7 +75,7 @@ class CascadedPidConfig:
 
 @dataclass(frozen=True)
 class ImcTuningConfig:
-  """IMC design of the cascade (control/imc.py): closed velocity loop 1 / (lambda s + 1) per axis.
+  """IMC design of the cascade (cpp/src/control/imc.cpp): closed velocity loop 1 / (lambda s + 1) per axis.
 
   The position loop is `position_to_velocity_ratio` times slower (MagLevWhiteBox: 25 ms / 5 ms).
   """

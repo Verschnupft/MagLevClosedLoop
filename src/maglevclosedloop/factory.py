@@ -1,22 +1,29 @@
-from pathlib import Path
-
 import torch
 from maglevsim import MagLevSim, ZeroController
 
-from .actuation import HalbachDqActuation
-from .compensation import NoCoilFieldCompensation
 from .config import ClosedLoopConfig
-from .control import CascadedPidController, imc_cascade_gains
-from .estimation import GaussNewtonPoseEstimator, NeuralPoseEstimator, OracleEstimator
-from .filtering import FiniteDifferenceFilter, LinearKalmanFilter, LowPassDifferenceFilter, kalman_config_for_controller
 from .loop import ClosedLoop
-from .reference import PiecewiseConstantReference
+from .native import (
+  REPOSITORY_ROOT,
+  CascadedPidController,
+  FiniteDifferenceFilter,
+  GaussNewtonPoseEstimator,
+  HalbachDqActuation,
+  LinearKalmanFilter,
+  LowPassDifferenceFilter,
+  NeuralPoseEstimator,
+  NoCoilFieldCompensation,
+  OracleEstimator,
+  PiecewiseConstantReference,
+  imc_cascade_gains,
+  kalman_config_for_controller,
+)
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+__all__ = ["REPOSITORY_ROOT", "build_closed_loop"]
 
 
 def build_closed_loop(config: ClosedLoopConfig) -> ClosedLoop:
-  """Default wiring. To exchange a stage, pass another implementation of its interface to `ClosedLoop`."""
+  """Default wiring. To exchange a stage, pass another stage of `native.py` to `ClosedLoop`."""
   torch.manual_seed(config.seed)
   plant = config.plant()
   sim = MagLevSim(config=plant, controller=ZeroController())
@@ -27,7 +34,7 @@ def build_closed_loop(config: ClosedLoopConfig) -> ClosedLoop:
   elif config.estimator == "neural":
     estimator = NeuralPoseEstimator.from_checkpoint(plant, REPOSITORY_ROOT / config.neural.checkpoint_path)
   elif config.estimator == "oracle":
-    estimator = OracleEstimator(sim.actual_pose_global_mmdeg)
+    estimator = OracleEstimator()
   else:
     raise ValueError(f"Unknown estimator {config.estimator!r}")
 

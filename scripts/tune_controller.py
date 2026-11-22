@@ -14,9 +14,13 @@ import sys
 import torch
 
 from maglevclosedloop.config import ClosedLoopConfig, ImcTuningConfig
-from maglevclosedloop.control import CascadedPidController, imc_cascade_gains
 from maglevclosedloop.factory import build_closed_loop
-from maglevclosedloop.filtering import LinearKalmanFilter, kalman_config_for_controller
+from maglevclosedloop.native import (
+  CascadedPidController,
+  LinearKalmanFilter,
+  imc_cascade_gains,
+  kalman_config_for_controller,
+)
 
 GROUPS = {"xy": (0, 1), "z": (2,), "tilt": (3, 4), "yaw": (5,)}
 CANDIDATES_S = (1e-3, 2e-3, 5e-3, 10e-3, 20e-3, 50e-3)

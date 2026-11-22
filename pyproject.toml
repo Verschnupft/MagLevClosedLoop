@@ -30,6 +30,8 @@ maglevsim = { workspace = true, editable = true }
 
 [dependency-groups]
 dev = [
+    "cmake>=3.25.0",
+    "ninja>=1.13.2",
     "pytest>=9.1.1",
     "ruff>=0.16.3",
 ]

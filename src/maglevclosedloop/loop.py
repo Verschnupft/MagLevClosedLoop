@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import torch
 from maglevsim import MagLevSim
 
-from .interfaces import Actuation, CoilFieldCompensation, Controller, MotionFilter, PoseEstimator, Reference
+from .native import ControlLoop, OracleEstimator
 
 
 @dataclass
@@ -21,18 +21,12 @@ class LoopLog:
 
 
 class ClosedLoop:
-  """Wire the stages around the simulator. This is the only class that calls MagLevSim."""
+  """Adapter between MagLevSim and the C++ control loop. This is the only class that calls MagLevSim.
 
-  def __init__(
-    self,
-    sim: MagLevSim,
-    reference: Reference,
-    compensation: CoilFieldCompensation,
-    estimator: PoseEstimator,
-    motion_filter: MotionFilter,
-    controller: Controller,
-    actuation: Actuation,
-  ) -> None:
+  The stages are the C++ stages of `native.py`; they can be exchanged until `run` injects them into the loop.
+  """
+
+  def __init__(self, sim: MagLevSim, reference, compensation, estimator, motion_filter, controller, actuation) -> None:
     self.sim = sim
     self.reference = reference
     self.compensation = compensation
@@ -43,13 +37,11 @@ class ClosedLoop:
 
   def run(self, cycles: int, initial_pose_mmdeg) -> LoopLog:
     initial_pose = torch.as_tensor(initial_pose_mmdeg, dtype=torch.float64)
+    loop = ControlLoop()
+    loop.init(self.compensation, self.estimator, self.motion_filter, self.controller, self.actuation, initial_pose)
     self.sim.reset(initial_pose)
-    self.motion_filter.reset(initial_pose)
-    pose = initial_pose  # the first prior is the known start pose
-    self.controller.reset()
 
     command = torch.zeros((self.sim.tile_count, 24, 3), dtype=torch.float64)
-    achieved_wrench = None
     rows = {name: [] for name in LoopLog.__dataclass_fields__}
     for cycle in range(cycles):
       time_s = cycle * self.sim.config.dt
@@ -57,15 +49,15 @@ class ClosedLoop:
       # The simulator samples Hall data at the pose before integrating this cycle.
       measured_pose = self.sim.actual_pose_global_mmdeg().detach().cpu().double()
       result = self.sim.step(reference, command_dqphi=command)
+      if isinstance(self.estimator, OracleEstimator):  # ground truth only for the oracle
+        self.estimator.set_true_pose(self.sim.actual_pose_global_mmdeg())
+      # The command of this cycle acts in the next one: one sample of transport delay, as on the hardware.
+      command, cycle_result = loop.step(result.hall_sensor_measurements, result.currents_abc, reference)
 
-      hall = self.compensation.compensate(result.hall_sensor_measurements, result.currents_abc)
-      # As FilteredPoseEstimator in MagLevPoseEstimation: predict, estimate from the prediction, update.
-      estimated_pose = self.estimator.estimate(hall, pose, self.motion_filter.predict())
-      pose, velocity = self.motion_filter.update(estimated_pose)
-      wrench = self.controller.compute(pose, velocity, reference, achieved_wrench)
-      command, achieved_wrench = self.actuation.compute(wrench, pose)
-
-      values = (torch.tensor(time_s), reference, measured_pose, estimated_pose, pose, velocity, wrench, command)
+      values = (
+        torch.tensor(time_s), reference, measured_pose, cycle_result.estimated_pose, cycle_result.filtered_pose,
+        cycle_result.velocity, cycle_result.wrench, command,
+      )
       for name, value in zip(rows, values, strict=True):
         rows[name].append(value)
     return LoopLog(**{name: torch.stack(values) for name, values in rows.items()})

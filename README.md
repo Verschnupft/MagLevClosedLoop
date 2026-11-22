@@ -2,7 +2,9 @@
 
 Minimal closed-loop control of the [MagLevSim](https://github.com/PhilippH18/MagLevSim) magnetic-levitation planar motor.
 
-The loop is built from exchangeable components: pose estimation, controller, and actuation (wrench to coil currents).
+The control logic is C++ in [cpp/](cpp/) (library `maglevcontrol`), so that the same code can run on the real system.
+The loop is built from exchangeable stages: coil-field compensation, pose estimation, motion filter, controller,
+and actuation (wrench to coil currents). A small Python adapter connects the C++ loop to the simulator.
 See [docs/architecture.md](docs/architecture.md).
 
 ## Setup
@@ -14,6 +16,8 @@ uv sync
 ```
 
 MagLevSim is a private repository; cloning the submodule needs read access.
+The C++ library needs a C++20 compiler on `PATH` (tested: MinGW-w64 GCC 15.1). CMake and Ninja come with `uv sync`.
+The Python adapter builds `cpp/build/` on first use and rebuilds changed sources.
 
 ## Run
 
@@ -28,3 +32,13 @@ Edit `CONFIG` in [run.py](run.py) (grid size, initial pose, setpoints, duration,
 ```bash
 .venv/Scripts/python -m pytest
 ```
+
+## C++ library without Python
+
+```bash
+cmake -S cpp -B cpp/build -G Ninja
+cmake --build cpp/build
+```
+
+`libmaglevcontrol.a` holds the stage classes (headers in `cpp/include/maglevcontrol/`).
+`maglevcontrol.dll` (or `.so`) exposes the C interface `c_api.h`.

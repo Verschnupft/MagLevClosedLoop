@@ -4,14 +4,24 @@ import math
 import pytest
 import torch
 from maglevsim import MagLevSim, ZeroController
+from maglevsim.physics import cuboid_field_exact, euler_to_rotation_matrix
 
-from maglevclosedloop.actuation import HalbachDqActuation
 from maglevclosedloop.config import CascadedPidConfig, ClosedLoopConfig, ImcTuningConfig, KalmanConfig, LowPassConfig
-from maglevclosedloop.control import CascadedPidController, imc_cascade_gains
-from maglevclosedloop.estimation import GaussNewtonPoseEstimator, NeuralPoseEstimator
-from maglevclosedloop.factory import REPOSITORY_ROOT
-from maglevclosedloop.filtering import FiniteDifferenceFilter, LinearKalmanFilter, LowPassDifferenceFilter
-from maglevclosedloop.filtering.bandwidth import process_psd_for_bandwidth
+from maglevclosedloop.factory import REPOSITORY_ROOT, build_closed_loop
+from maglevclosedloop.native import (
+  CascadedPidController,
+  ControlLoop,
+  FiniteDifferenceFilter,
+  GaussNewtonPoseEstimator,
+  HalbachDqActuation,
+  LinearKalmanFilter,
+  LowPassDifferenceFilter,
+  NeuralPoseEstimator,
+  PiecewiseConstantReference,
+  imc_cascade_gains,
+  process_psd_for_bandwidth,
+)
+from maglevclosedloop.plant import plant_arrays
 
 HOVER = (120.0, 120.0, 4.0, 0.0, 0.0, 0.0)
 
@@ -37,15 +47,15 @@ def test_motion_filter_tracks_a_constant_velocity_ramp(make_filter):
 
 
 @pytest.mark.parametrize("make_filter", [
-  lambda dt, noise_std: LinearKalmanFilter(KalmanConfig(), dt),
-  lambda dt, noise_std: LowPassDifferenceFilter(LowPassConfig(), dt),
+  lambda dt: LinearKalmanFilter(KalmanConfig(), dt),
+  lambda dt: LowPassDifferenceFilter(LowPassConfig(), dt),
 ])
 def test_smoothing_filters_reduce_velocity_noise(make_filter):
   dt = 250e-6
   torch.manual_seed(0)
   start = torch.tensor(HOVER, dtype=torch.float64)
   noise_std = 1e-3
-  smoothing = make_filter(dt, noise_std)
+  smoothing = make_filter(dt)
   difference = FiniteDifferenceFilter(dt)
   smoothing.reset(start)
   difference.reset(start)
@@ -81,7 +91,7 @@ def test_actuation_on_a_grid_matches_the_single_tile_pattern():
   assert torch.all(command[[0, 2, 3, 4, 5], :, :2] == 0)
 
 
-PRIOR_ERROR = torch.tensor([1.0, -1.0, 0.3, 0.2, 0.2, -1.0])
+PRIOR_ERROR = torch.tensor([1.0, -1.0, 0.3, 0.2, 0.2, -1.0], dtype=torch.float64)
 
 
 def make_estimator(name: str, config: ClosedLoopConfig):
@@ -91,6 +101,27 @@ def make_estimator(name: str, config: ClosedLoopConfig):
   return NeuralPoseEstimator.from_checkpoint(config.plant(), REPOSITORY_ROOT / config.neural.checkpoint_path)
 
 
+def simulated_hall(config: ClosedLoopConfig, pose) -> torch.Tensor:
+  """Noise-free mover field from MagLevSim; coils are off at reset."""
+  config = dataclasses.replace(config, device="cpu", sensor_noise_std_counts=0.0)
+  sim = MagLevSim(config=config.plant(), controller=ZeroController())
+  sim.reset(pose)
+  return sim.state.hall_measurements
+
+
+def mover_field(config: ClosedLoopConfig, pose) -> torch.Tensor:
+  """Hall counts `(tile_count, 50, 3)` of the exact MagLevSim cuboid model, without the slow simulator set-up of a grid."""
+  plant, arrays = config.plant(), plant_arrays(config.plant())
+  pose = torch.tensor(pose, dtype=torch.float64)
+  center = torch.stack([pose[0] / 1000 - plant.grid.array_width_m / 2, pose[1] / 1000 - plant.grid.array_height_m / 2, pose[2] / 1000])
+  rotation = euler_to_rotation_matrix(pose[3:])
+  elements = torch.from_numpy(arrays.sensor_positions_m)[:, None, :] + torch.from_numpy(arrays.sensor_element_offsets_m)[None]
+  local = (elements - center) @ rotation
+  magnets = [torch.from_numpy(a) for a in (arrays.magnet_offsets_m, arrays.magnet_dimensions_m, arrays.magnet_polarizations_t)]
+  field = (cuboid_field_exact(local[..., None, :] - magnets[0], magnets[1], magnets[2]).sum(-2) @ rotation.T).diagonal(dim1=-2, dim2=-1)
+  return (torch.stack([field[:, 1], field[:, 0], field[:, 2]], -1) * plant.scaling_const).reshape(-1, 50, 3)
+
+
 TOLERANCE = {"gauss_newton": 1e-3, "neural": 0.1}  # mm and deg; the network is trained, not exact
 
 
@@ -98,21 +129,20 @@ TOLERANCE = {"gauss_newton": 1e-3, "neural": 0.1}  # mm and deg; the network is 
 def test_estimators_work_on_a_grid(name):
   pose = (300.0, 250.0, 3.5, -0.4, 0.2, 5.0)
   config = ClosedLoopConfig(grid_rows=2, grid_cols=3)
-  forward_model = GaussNewtonPoseEstimator(config.plant(), config.gauss_newton)  # exact mover field, like MagLevSim
-  hall = forward_model.predict_counts(forward_model._to_world(torch.tensor(pose, dtype=torch.float64))).reshape(6, 50, 3)
-  prior = torch.tensor(pose) + PRIOR_ERROR
+  hall = mover_field(config, pose)
+  prior = torch.tensor(pose, dtype=torch.float64) + PRIOR_ERROR
   error = make_estimator(name, config).estimate(hall, prior, prior) - torch.tensor(pose, dtype=torch.float64)
   assert error.abs().max() < TOLERANCE[name]
 
 
 def test_estimators_match_the_simulator():
   pose = (121.3, 118.7, 4.2, 0.3, -0.2, 1.5)
-  config = ClosedLoopConfig(device="cpu", sensor_noise_std_counts=0.0)  # exact model comparison
-  sim = MagLevSim(config=config.plant(), controller=ZeroController())
-  sim.reset(pose)  # coils are off at reset, so the Hall data holds only the mover field
+  config = ClosedLoopConfig()
+  hall = simulated_hall(config, pose)
+  assert (hall - mover_field(config, pose)).abs().max() < 1e-2  # the test model is the simulator model
   for name, tolerance in TOLERANCE.items():
-    prior = torch.tensor(pose) + PRIOR_ERROR
-    error = make_estimator(name, config).estimate(sim.state.hall_measurements, prior, prior) - torch.tensor(pose, dtype=torch.float64)
+    prior = torch.tensor(pose, dtype=torch.float64) + PRIOR_ERROR
+    error = make_estimator(name, config).estimate(hall, prior, prior) - torch.tensor(pose, dtype=torch.float64)
     assert error.abs().max() < tolerance, name
 
 
@@ -163,7 +193,8 @@ def test_anti_windup_stops_the_integral_while_saturated():
     for _ in range(4000):
       wrench = controller.compute(pose, torch.zeros(6), reference, achieved)
       achieved = torch.tensor(gains.wrench_offset, dtype=torch.float64) if saturated else wrench
-    integrals[saturated] = controller._integral[0].item()
+    # No D part and no x offset: the wrench is the P part plus the integral.
+    integrals[saturated] = wrench[0].item() - gains.velocity_kp[0] * gains.position_kp_per_s[0] * 5.0
   assert abs(integrals[True]) < 0.5 * abs(integrals[False])
 
 
@@ -171,9 +202,8 @@ def test_one_gauss_newton_step_from_a_close_prior():
   pose = torch.tensor((121.3, 118.7, 4.2, 0.3, -0.2, 1.5), dtype=torch.float64)
   config = ClosedLoopConfig()
   estimator = GaussNewtonPoseEstimator(config.plant(), config.gauss_newton)  # default: one step, as cpp_parallel_taylor_1
-  hall = estimator.predict_counts(estimator._to_world(pose)).reshape(1, 50, 3)
   prior = pose + 0.01 * PRIOR_ERROR  # one control cycle of motion is far below this
-  assert (estimator.estimate(hall, prior, prior) - pose).abs().max() < 1e-4
+  assert (estimator.estimate(mover_field(config, pose.tolist()), prior, prior) - pose).abs().max() < 1e-4
 
 
 def test_kalman_filter_aligns_the_yaw_branch():
@@ -184,3 +214,21 @@ def test_kalman_filter_aligns_the_yaw_branch():
   kalman.predict()
   pose, _ = kalman.update(torch.tensor((120.0, 120.0, 4.0, 0.0, 0.0, 90.0), dtype=torch.float64))  # same mover, other branch
   assert abs(pose[5]) < 1e-6
+
+
+def test_reference_holds_each_setpoint_until_the_next():
+  reference = PiecewiseConstantReference(((0.05, (2.0,) * 6), (0.0, (1.0,) * 6)))
+  assert reference.pose_mmdeg(-1.0)[0] == 1.0
+  assert reference.pose_mmdeg(0.049)[0] == 1.0
+  assert reference.pose_mmdeg(0.05)[0] == 2.0
+
+
+def test_closed_loop_hovers_with_the_oracle():
+  config = ClosedLoopConfig(estimator="oracle", reference_schedule=((0.0, HOVER),))
+  log = build_closed_loop(config).run(80, config.initial_pose_mmdeg)
+  assert (log.measured_pose[-1] - torch.tensor(HOVER, dtype=torch.float64)).abs().max() < 0.05
+
+
+def test_control_loop_needs_init():
+  with pytest.raises(RuntimeError, match="init was not called"):
+    ControlLoop().reset(HOVER)
