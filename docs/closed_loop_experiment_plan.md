@@ -162,10 +162,10 @@ Order: R -> T -> D3 -> D1, D2. Ask the user before multi-hour runs; commit the e
   shadow replay of `data/e0/oracle_hover_seed<k>.npz`). GN and MLP reproduce E0 exactly. GNN and Transformer-S have
   15-20 % larger R in x/y than the MLP values they used so far (Transformer-S yaw +29 %); Transformer-S has a hover x bias
   of about 6 um.
-- Open decision (see `MagLevClosedLoopExperiments/PROTOCOL.md`, deviation 3): take R per estimator from the chapter-8 fit
-  (`filter_tuning_seed20261029_g45.json`, the cache the notebooks use; same method as the thesis), or refit at hover with a
-  1 s oracle hover. Either way each estimator gets its own `measurement_std` (today all networks get the MLP R through
-  `final_kalman_changes("neural")`).
+- Decided (user, 2026-11-29): R per estimator from the chapter-8 fit. Done: `experiments/thesis_r.py` ->
+  `results/thesis_r/measurement_std.json`; use `common.with_thesis_kalman(config, method)` (B u, rule factor 5 / z 2,
+  Q from the rule with this R and the current controller). Oracle uses `gauss_newton`.
+- The controller default changed after E9 (`results/controller_tuning`, `robust`). T and D use the new default.
 
 ### T - Tracking with all estimators (rerun of `experiments/tracking.py`)
 
