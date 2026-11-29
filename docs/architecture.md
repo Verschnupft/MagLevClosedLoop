@@ -30,14 +30,16 @@ cpp/                              C++ library maglevcontrol (C++20, no third-par
     c_api.h                       C interface (used by the Python adapter)
   src/                            one .cpp (.cu for CUDA) per header
 
-src/maglevclosedloop/             Python adapter
-  config.py                       ClosedLoopConfig and the stage configs (all user-facing values)
-  plant.py                        plant arrays from MagLevSim (only user of MagLevSim internals)
-  native.py                       ctypes binding, one class per C++ stage; builds cpp/ on first use
-  factory.py                      default wiring: config -> ClosedLoop
-  loop.py                         ClosedLoop: steps MagLevSim and the C++ ControlLoop
-  parameters.py                   writes the parameter and network files from ClosedLoopConfig
-run.py, export.py                 start the simulated loop; write the hardware parameter files
+python/                           Python project (pyproject.toml, uv.lock, .venv): simulator host of the C++ loop
+  src/maglevclosedloop/           Python adapter
+    config.py                     ClosedLoopConfig and the stage configs (all user-facing values)
+    plant.py                      plant arrays from MagLevSim (only user of MagLevSim internals)
+    native.py                     ctypes binding, one class per C++ stage; builds cpp/ on first use
+    factory.py                    default wiring: config -> ClosedLoop
+    loop.py                       ClosedLoop: steps MagLevSim and the C++ ControlLoop
+    parameters.py                 writes the parameter and network files from ClosedLoopConfig
+  run.py, export.py               start the simulated loop; write the hardware parameter files
+  tests/                          pytest tests
 ```
 
 ## Stages

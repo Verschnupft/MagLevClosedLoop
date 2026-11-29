@@ -2,7 +2,7 @@
 name = "maglevclosedloop"
 version = "0.1.0"
 description = "Minimal, modular closed-loop control for the MagLevSim magnetic-levitation planar motor"
-readme = "README.md"
+readme = "../README.md"
 authors = [
     { name = "Merlin Scholz", email = "101355089+Verschnupft@users.noreply.github.com" }
 ]
@@ -20,13 +20,8 @@ build-backend = "uv_build"
 [[tool.uv.index]]
 url = "https://download.pytorch.org/whl/cu132"
 
-[tool.uv.workspace]
-members = [
-    "external/MagLevSim",
-]
-
 [tool.uv.sources]
-maglevsim = { workspace = true, editable = true }
+maglevsim = { path = "../external/MagLevSim", editable = true }
 
 [dependency-groups]
 dev = [
@@ -39,4 +34,3 @@ dev = [
 [tool.ruff]
 indent-width = 2
 line-length = 120
-extend-exclude = ["external"]

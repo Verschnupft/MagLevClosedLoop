@@ -31,7 +31,7 @@ from .config import (
 )
 from .plant import plant_arrays
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 CPP_DIR = REPOSITORY_ROOT / "cpp"
 TENSORRT_ROOT = os.environ.get("TENSORRT_ROOT")
 BUILD_DIR = CPP_DIR / "build" / ("cuda" if TENSORRT_ROOT else "cpu")

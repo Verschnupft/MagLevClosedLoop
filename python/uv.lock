@@ -2,12 +2,6 @@ version = 1
 revision = 3
 requires-python = ">=3.12"
 
-[manifest]
-members = [
-    "maglevclosedloop",
-    "maglevsim",
-]
-
 [[package]]
 name = "cmake"
 version = "3.25.0"
@@ -160,7 +154,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "maglevsim", editable = "external/MagLevSim" },
+    { name = "maglevsim", editable = "../external/MagLevSim" },
     { name = "numpy", specifier = ">=2.5.2" },
     { name = "torch", specifier = ">=2.13.0" },
 ]
@@ -176,7 +170,7 @@ dev = [
 [[package]]
 name = "maglevsim"
 version = "0.1.0"
-source = { editable = "external/MagLevSim" }
+source = { editable = "../external/MagLevSim" }
 dependencies = [
     { name = "numpy" },
     { name = "torch" },

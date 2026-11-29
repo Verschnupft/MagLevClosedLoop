@@ -18,6 +18,7 @@ not repeat them.
 ## Run
 
 ```bash
+cd python
 .venv/Scripts/python run.py
 .venv/Scripts/python -m pytest
 .venv/Scripts/python -m ruff check .

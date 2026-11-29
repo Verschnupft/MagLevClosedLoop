@@ -11,7 +11,7 @@ See [docs/architecture.md](docs/architecture.md).
 
 ```bash
 git clone --recurse-submodules https://github.com/Verschnupft/MagLevClosedLoop.git
-cd MagLevClosedLoop
+cd MagLevClosedLoop/python
 uv sync
 ```
 
@@ -21,13 +21,15 @@ The Python adapter builds `cpp/build/` on first use and rebuilds changed sources
 
 ## Run
 
-Edit `CONFIG` in [run.py](run.py) (grid size, initial pose, setpoints, duration, estimator), then:
+Edit `CONFIG` in [python/run.py](python/run.py) (grid size, initial pose, setpoints, duration, estimator), then, in `python/`:
 
 ```bash
 .venv/Scripts/python run.py
 ```
 
 ## Tests
+
+In `python/`:
 
 ```bash
 .venv/Scripts/python -m pytest
