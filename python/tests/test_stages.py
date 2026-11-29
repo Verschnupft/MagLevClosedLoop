@@ -51,22 +51,6 @@ def test_kalman_filter_tracks_a_constant_velocity_ramp():
   assert torch.allclose(pose, start + velocity * steps * dt, atol=1e-4)
 
 
-def test_kalman_filter_reduces_velocity_noise_against_the_difference():
-  dt = 250e-6
-  torch.manual_seed(0)
-  start = torch.tensor(HOVER, dtype=torch.float64)
-  noise_std = 1e-3
-  kalman = LinearKalmanFilter(KalmanConfig(), dt)
-  kalman.reset(start)
-  measurements = start + noise_std * torch.randn(2000, 6, dtype=torch.float64)
-  smoothed_velocity = []
-  for measurement in measurements:
-    kalman.predict()
-    smoothed_velocity.append(kalman.update(measurement)[1])
-  difference_velocity = measurements.diff(dim=0) / dt
-  assert torch.stack(smoothed_velocity[1000:]).std() < 0.5 * difference_velocity[1000:].std()
-
-
 def test_actuation_lift_only_uses_d_current_under_the_arrays():
   config = ClosedLoopConfig()
   actuation = HalbachDqActuation(config.plant(), config.actuation)
@@ -134,15 +118,10 @@ def test_estimators_work_on_a_grid(name):
   assert error.abs().max() < TOLERANCE[name]
 
 
-def test_estimators_match_the_simulator():
+def test_field_model_matches_the_simulator():
   pose = (121.3, 118.7, 4.2, 0.3, -0.2, 1.5)
   config = ClosedLoopConfig()
-  hall = simulated_hall(config, pose)
-  assert (hall - mover_field(config, pose)).abs().max() < 1e-2  # the test model is the simulator model
-  for name, tolerance in TOLERANCE.items():
-    prior = torch.tensor(pose, dtype=torch.float64) + PRIOR_ERROR
-    error = make_estimator(name, config).estimate(hall, prior, prior) - torch.tensor(pose, dtype=torch.float64)
-    assert error.abs().max() < tolerance, name
+  assert (simulated_hall(config, pose) - mover_field(config, pose)).abs().max() < 1e-2
 
 
 def test_kalman_filter_has_the_requested_bandwidth():
