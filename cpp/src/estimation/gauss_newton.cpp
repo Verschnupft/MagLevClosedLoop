@@ -1,7 +1,6 @@
 #include "maglevcontrol/estimation/gauss_newton.hpp"
 
 #include <cmath>
-#include <stdexcept>
 
 #include "maglevcontrol/rotation.hpp"
 
@@ -9,13 +8,14 @@ namespace maglevcontrol {
 namespace {
 
 // Least-squares solution of the (rows x 6) system by Householder QR; avoids squaring the condition number.
+// False for a rank-deficient matrix.
 template <std::size_t Rows>
-std::array<double, 6> solve_least_squares(std::array<std::array<double, 6>, Rows> a, std::array<double, Rows> b) {
+bool solve_least_squares(std::array<std::array<double, 6>, Rows> a, std::array<double, Rows> b, std::array<double, 6>& x) {
   for (std::size_t k = 0; k < 6; ++k) {
     double norm = 0.0;
     for (std::size_t i = k; i < Rows; ++i) norm += a[i][k] * a[i][k];
     norm = std::sqrt(norm);
-    if (norm < 1e-300) throw std::runtime_error("rank-deficient Jacobian");
+    if (norm < 1e-300) return false;
     const double alpha = -std::copysign(norm, a[k][k]);
     std::array<double, Rows> v{};
     for (std::size_t i = k; i < Rows; ++i) v[i] = a[i][k];
@@ -35,13 +35,13 @@ std::array<double, 6> solve_least_squares(std::array<std::array<double, 6>, Rows
     for (std::size_t i = k; i < Rows; ++i) b[i] -= dot * v[i];
     a[k][k] = alpha;
   }
-  std::array<double, 6> x{};
+  x = {};
   for (std::size_t i = 6; i-- > 0;) {
     double value = b[i];
     for (std::size_t j = i + 1; j < 6; ++j) value -= a[i][j] * x[j];
     x[i] = value / a[i][i];
   }
-  return x;
+  return true;
 }
 
 }  // namespace
@@ -53,15 +53,18 @@ GaussNewtonPoseEstimator::GaussNewtonPoseEstimator(const PlantModel& plant, cons
       field_model_(std::move(field_model)),
       hall_values_(plant.sensor_positions_m.size() * 3),
       half_array_mm_{plant.array_width_m() * 500.0, plant.array_height_m() * 500.0} {
-  if (config.max_iterations < 1) throw std::invalid_argument("max_iterations must be at least 1");
-  if (config.fast_field) throw std::invalid_argument("fast_field is implemented only by the CUDA estimator");
-  if (!field_model_ || field_model_->sensor_count() != plant.sensor_positions_m.size())
-    throw std::invalid_argument("field model does not match the plant");
+  require(window_.status());
+  require(config.max_iterations >= 1, "max_iterations must be at least 1");
+  require(!config.fast_field, "fast_field is implemented only by the CUDA estimator");
+  if (require(field_model_ != nullptr, "field model is required")) require(field_model_->status());
+  require(field_model_ && field_model_->sensor_count() == plant.sensor_positions_m.size(),
+          "field model does not match the plant");
 }
 
-Pose GaussNewtonPoseEstimator::estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg,
-                                        const Pose& initial_mmdeg) {
-  if (hall_counts.size() != hall_values_) throw std::invalid_argument("Hall data size does not match the grid");
+Status GaussNewtonPoseEstimator::estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg,
+                                          const Pose& initial_mmdeg, Pose& pose_mmdeg) {
+  if (!status_.ok()) return status_;
+  if (hall_counts.size() != hall_values_) return {StatusCode::kInvalidArgument, "Hall data size does not match the grid"};
   const SensorWindow::Selection window = window_.select(prior_mmdeg[0], prior_mmdeg[1]);
   std::array<double, kWindowValues> measured{};
   for (std::size_t s = 0; s < kSensorsPerTile; ++s)
@@ -79,7 +82,8 @@ Pose GaussNewtonPoseEstimator::estimate(std::span<const double> hall_counts, con
     field_model_->linearize(pose, window.indices, field, std::span<double>(jacobian.front().data(), kWindowValues * 6));
     std::array<double, kWindowValues> residual{};
     for (std::size_t i = 0; i < kWindowValues; ++i) residual[i] = measured[i] - field[i];
-    const std::array<double, 6> step = solve_least_squares(jacobian, residual);
+    std::array<double, 6> step{};
+    if (!solve_least_squares(jacobian, residual, step)) return {StatusCode::kNumericalFailure, "rank-deficient Jacobian"};
     double norm = 0.0;
     for (std::size_t i = 0; i < 6; ++i) {
       pose[i] += step[i];
@@ -87,8 +91,9 @@ Pose GaussNewtonPoseEstimator::estimate(std::span<const double> hall_counts, con
     }
     if (std::sqrt(norm) < config_.step_tolerance) break;
   }
-  return {pose[0] * 1000.0 + half_array_mm_[0], pose[1] * 1000.0 + half_array_mm_[1], pose[2] * 1000.0,
-          rad_to_deg(pose[3]),       rad_to_deg(pose[4]),       rad_to_deg(pose[5])};
+  pose_mmdeg = {pose[0] * 1000.0 + half_array_mm_[0], pose[1] * 1000.0 + half_array_mm_[1], pose[2] * 1000.0,
+                rad_to_deg(pose[3]),       rad_to_deg(pose[4]),       rad_to_deg(pose[5])};
+  return {};
 }
 
 }  // namespace maglevcontrol

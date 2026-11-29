@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
 
 #include "maglevcontrol/rotation.hpp"
 
@@ -25,21 +24,23 @@ float activate(float x, Activation activation) {
 }  // namespace
 
 MlpNetwork::MlpNetwork(std::vector<DenseLayer> layers) : layers_(std::move(layers)) {
-  if (layers_.empty()) throw std::invalid_argument("network has no layers");
+  if (!require(!layers_.empty(), "network has no layers")) return;
   std::size_t width = 0;
   for (std::size_t i = 0; i < layers_.size(); ++i) {
     const auto& layer = layers_[i];
-    if (layer.weights.size() != layer.in_dim * layer.out_dim || layer.bias.size() != layer.out_dim)
-      throw std::invalid_argument("layer weights do not match its dimensions");
-    if (i > 0 && layer.in_dim != layers_[i - 1].out_dim) throw std::invalid_argument("layer dimensions do not chain");
+    require(layer.in_dim > 0 && layer.out_dim > 0, "layer dimensions must be positive");
+    require(layer.weights.size() == layer.in_dim * layer.out_dim && layer.bias.size() == layer.out_dim,
+            "layer weights do not match its dimensions");
+    require(i == 0 || layer.in_dim == layers_[i - 1].out_dim, "layer dimensions do not chain");
     width = std::max(width, layer.out_dim);
   }
   buffer_a_.resize(width);
   buffer_b_.resize(width);
 }
 
-std::span<const float> MlpNetwork::forward(std::span<const float> input) {
-  if (input.size() != input_dim()) throw std::invalid_argument("network input has the wrong size");
+Status MlpNetwork::forward(std::span<const float> input, std::span<const float>& output) {
+  if (!status_.ok()) return status_;
+  if (input.size() != input_dim()) return {StatusCode::kInvalidArgument, "network input has the wrong size"};
   const float* x = input.data();
   float* out = buffer_a_.data();
   for (const auto& layer : layers_) {
@@ -52,7 +53,8 @@ std::span<const float> MlpNetwork::forward(std::span<const float> input) {
     x = out;
     out = out == buffer_a_.data() ? buffer_b_.data() : buffer_a_.data();
   }
-  return {x, output_dim()};
+  output = {x, output_dim()};
+  return {};
 }
 
 Pose DirectPoseDecoder::decode(std::span<const double> encoded, const Pose&) const {
@@ -64,8 +66,8 @@ Pose UnitVectorPoseDecoder::decode(std::span<const double> encoded, const Pose& 
   if (uz_from_tilt_) u[2] = std::sqrt(std::max(1.0 - u[0] * u[0] - u[1] * u[1], 0.0));
   const double norm = std::max(std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), 1e-8);
   for (double& value : u) value /= norm;
-  // Shortest-arc rotation from e_z to u.
-  const double w = 1.0 / (1.0 + u[2]);
+  // Shortest-arc rotation from e_z to u (undefined for u = -e_z, an upside-down mover).
+  const double w = 1.0 / std::max(1.0 + u[2], 1e-12);
   const Mat3 swing = {{{1.0 - u[0] * u[0] * w, -u[0] * u[1] * w, u[0]},
                        {-u[0] * u[1] * w, 1.0 - u[1] * u[1] * w, u[1]},
                        {-u[0], -u[1], u[2]}}};
@@ -89,20 +91,26 @@ NeuralPoseEstimator::NeuralPoseEstimator(const PlantModel& plant, std::unique_pt
     : hall_values_(plant.sensor_positions_m.size() * 3),
       window_(plant),
       network_(std::move(network)), normalization_(std::move(normalization)), decoder_(std::move(decoder)) {
-  if (!network_) throw std::invalid_argument("network is required");
+  if (!require(window_.status()) || !require(network_ != nullptr, "network is required") ||
+      !require(network_->status()))
+    return;
   const std::size_t inputs = kSensorsPerTile * 3, outputs = network_->output_dim();
-  if (network_->input_dim() != inputs) throw std::invalid_argument("network must take the 150 window values");
-  if (normalization_.input_mean.size() != inputs || normalization_.input_std.size() != inputs ||
-      normalization_.output_mean.size() != outputs || normalization_.output_std.size() != outputs)
-    throw std::invalid_argument("normalization does not match the network");
-  if (!decoder_ || decoder_->encoded_dim() != outputs) throw std::invalid_argument("decoder does not match the network");
+  require(network_->input_dim() == inputs, "network must take the 150 window values");
+  require(normalization_.input_mean.size() == inputs && normalization_.input_std.size() == inputs &&
+              normalization_.output_mean.size() == outputs && normalization_.output_std.size() == outputs,
+          "normalization does not match the network");
+  const auto positive = [](float value) { return std::isfinite(value) && value > 0.0f; };
+  require(std::all_of(normalization_.input_std.begin(), normalization_.input_std.end(), positive),
+          "input standard deviations must be positive");
+  require(decoder_ != nullptr && decoder_->encoded_dim() == outputs, "decoder does not match the network");
   input_.resize(inputs);
   encoded_.resize(outputs);
 }
 
-Pose NeuralPoseEstimator::estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg,
-                                   const Pose& initial_mmdeg) {
-  if (hall_counts.size() != hall_values_) throw std::invalid_argument("Hall data size does not match the grid");
+Status NeuralPoseEstimator::estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg,
+                                     const Pose& initial_mmdeg, Pose& pose_mmdeg) {
+  if (!status_.ok()) return status_;
+  if (hall_counts.size() != hall_values_) return {StatusCode::kInvalidArgument, "Hall data size does not match the grid"};
   const SensorWindow::Selection window = window_.select(prior_mmdeg[0], prior_mmdeg[1]);
   for (std::size_t s = 0; s < kSensorsPerTile; ++s)
     for (std::size_t k = 0; k < 3; ++k) {
@@ -110,13 +118,14 @@ Pose NeuralPoseEstimator::estimate(std::span<const double> hall_counts, const Po
       input_[i] = (static_cast<float>(hall_counts[3 * window.indices[s] + k]) - normalization_.input_mean[i]) /
                   normalization_.input_std[i];
     }
-  const std::span<const float> output = network_->forward(input_);
+  std::span<const float> output;
+  if (const Status forwarded = network_->forward(input_, output); !forwarded.ok()) return forwarded;
   for (std::size_t i = 0; i < encoded_.size(); ++i)
     encoded_[i] = static_cast<double>(output[i] * normalization_.output_std[i] + normalization_.output_mean[i]);
-  Pose pose = decoder_->decode(encoded_, initial_mmdeg);
-  pose[0] += window.offset_mm[0];
-  pose[1] += window.offset_mm[1];
-  return pose;
+  pose_mmdeg = decoder_->decode(encoded_, initial_mmdeg);
+  pose_mmdeg[0] += window.offset_mm[0];
+  pose_mmdeg[1] += window.offset_mm[1];
+  return {};
 }
 
 }  // namespace maglevcontrol

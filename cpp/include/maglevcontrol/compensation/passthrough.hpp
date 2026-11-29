@@ -7,8 +7,8 @@ namespace maglevcontrol {
 // Pass Hall data through unchanged (no stator field removed).
 class NoCoilFieldCompensation final : public CoilFieldCompensation {
  public:
-  void compensate(std::span<const double> hall_counts, std::span<const double> coil_currents_abc,
-                  std::span<double> compensated) override;
+  Status compensate(std::span<const double> hall_counts, std::span<const double> coil_currents_abc,
+                    std::span<double> compensated) override;
 };
 
 }  // namespace maglevcontrol

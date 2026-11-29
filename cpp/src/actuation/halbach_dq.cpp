@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
-#include <stdexcept>
 
 #include "maglevcontrol/rotation.hpp"
 
@@ -12,15 +11,15 @@ namespace {
 
 using Matrix6 = std::array<std::array<double, 6>, 6>;
 
-// Inverse of a well-conditioned 6 x 6 matrix by Gauss-Jordan elimination with partial pivoting.
-Matrix6 invert(Matrix6 a) {
-  Matrix6 inverse{};
+// Inverse of a well-conditioned 6 x 6 matrix by Gauss-Jordan elimination with partial pivoting; false when singular.
+bool invert(Matrix6 a, Matrix6& inverse) {
+  inverse = {};
   for (std::size_t i = 0; i < 6; ++i) inverse[i][i] = 1.0;
   for (std::size_t column = 0; column < 6; ++column) {
     std::size_t pivot = column;
     for (std::size_t row = column + 1; row < 6; ++row)
       if (std::abs(a[row][column]) > std::abs(a[pivot][column])) pivot = row;
-    if (a[pivot][column] == 0.0) throw std::runtime_error("force map is singular");
+    if (a[pivot][column] == 0.0) return false;
     std::swap(a[column], a[pivot]);
     std::swap(inverse[column], inverse[pivot]);
     const double scale = 1.0 / a[column][column];
@@ -37,14 +36,16 @@ Matrix6 invert(Matrix6 a) {
       }
     }
   }
-  return inverse;
+  return true;
 }
 
 }  // namespace
 
 HalbachDqActuation::HalbachDqActuation(const PlantModel& plant, const HalbachActuationConfig& config)
     : config_(config), coil_limit_incr_(plant.coil_limit_incr), coil_is_x_(plant.coil_is_x) {
-  plant.validate();
+  if (!require(plant.validate())) return;
+  require(config.pole_pair_length_mm > 0.0 && config.force_k_xy_N_per_incr != 0.0,
+          "pole pair length and lateral force constant must not be zero");
   const double half_x_mm = plant.array_width_m() * 500.0, half_y_mm = plant.array_height_m() * 500.0;
   for (const auto& center : plant.coil_centers_m)
     coil_centers_mm_.push_back({center[0] * 1000.0 + half_x_mm, center[1] * 1000.0 + half_y_mm});
@@ -69,8 +70,9 @@ HalbachDqActuation::ForceMap HalbachDqActuation::force_to_wrench(double h_m) con
            {-b, 0, b, 0, b, 0, -b, 0}}};
 }
 
-Wrench HalbachDqActuation::compute(const Wrench& wrench, const Pose& pose, std::span<double> command) {
-  if (command.size() != coil_centers_mm_.size() * 3) throw std::invalid_argument("command size does not match the grid");
+Status HalbachDqActuation::compute(const Wrench& wrench, const Pose& pose, std::span<double> command, Wrench& achieved) {
+  if (!status_.ok()) return status_;
+  if (command.size() != coil_centers_mm_.size() * 3) return {StatusCode::kInvalidArgument, "command size does not match the grid"};
   const double z_m = pose[2] / 1000.0;
   const ForceMap map = force_to_wrench(z_m);
 
@@ -79,7 +81,8 @@ Wrench HalbachDqActuation::compute(const Wrench& wrench, const Pose& pose, std::
   for (std::size_t i = 0; i < 6; ++i)
     for (std::size_t j = 0; j < 6; ++j)
       for (std::size_t k = 0; k < 8; ++k) gram[i][j] += map[i][k] * map[j][k];
-  const Matrix6 gram_inverse = invert(gram);
+  Matrix6 gram_inverse{};
+  if (!invert(gram, gram_inverse)) return {StatusCode::kNumericalFailure, "force map is singular"};
   std::array<double, 6> dual{};
   for (std::size_t i = 0; i < 6; ++i)
     for (std::size_t j = 0; j < 6; ++j) dual[i] += gram_inverse[i][j] * wrench[j];
@@ -90,6 +93,7 @@ Wrench HalbachDqActuation::compute(const Wrench& wrench, const Pose& pose, std::
   // All coils under one array carry the same d and q, so the coil limit applies per array.
   const auto& p = config_.force_k_z_poly;
   const double k_z = p[0] * z_m * z_m + p[1] * z_m + p[2];
+  if (k_z == 0.0) return {StatusCode::kNumericalFailure, "lift force constant is zero at this height"};
   const double k_xy = config_.force_k_xy_N_per_incr;
   std::array<double, kArrays> d_array{}, q_array{};
   for (std::size_t a = 0; a < kArrays; ++a) {
@@ -125,10 +129,10 @@ Wrench HalbachDqActuation::compute(const Wrench& wrench, const Pose& pose, std::
     achieved_forces[2 * a] = has_coil[a] ? q_array[a] * k_xy : 0.0;
     achieved_forces[2 * a + 1] = has_coil[a] ? d_array[a] * k_z : 0.0;
   }
-  Wrench achieved{};
+  achieved = {};
   for (std::size_t i = 0; i < 6; ++i)
     for (std::size_t k = 0; k < 8; ++k) achieved[i] += map[i][k] * achieved_forces[k];
-  return achieved;
+  return {};
 }
 
 }  // namespace maglevcontrol

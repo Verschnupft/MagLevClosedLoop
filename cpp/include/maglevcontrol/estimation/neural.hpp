@@ -22,22 +22,22 @@ struct DenseLayer {
 };
 
 // Network from the standardized Hall window to standardized outputs.
-class PoseNetwork {
+class PoseNetwork : public Checked {
  public:
   virtual ~PoseNetwork() = default;
   virtual std::size_t input_dim() const = 0;
   virtual std::size_t output_dim() const = 0;
-  // Returns a view of an internal buffer; it stays valid until the next call.
-  virtual std::span<const float> forward(std::span<const float> input) = 0;
+  // `output`: a view of an internal buffer; it stays valid until the next call.
+  virtual Status forward(std::span<const float> input, std::span<const float>& output) = 0;
 };
 
 // Multilayer perceptron in float32, as the trained network.
 class MlpNetwork final : public PoseNetwork {
  public:
   explicit MlpNetwork(std::vector<DenseLayer> layers);
-  std::size_t input_dim() const override { return layers_.front().in_dim; }
-  std::size_t output_dim() const override { return layers_.back().out_dim; }
-  std::span<const float> forward(std::span<const float> input) override;
+  std::size_t input_dim() const override { return layers_.empty() ? 0 : layers_.front().in_dim; }
+  std::size_t output_dim() const override { return layers_.empty() ? 0 : layers_.back().out_dim; }
+  Status forward(std::span<const float> input, std::span<const float>& output) override;
 
  private:
   std::vector<DenseLayer> layers_;
@@ -85,7 +85,8 @@ class NeuralPoseEstimator final : public PoseEstimator {
   NeuralPoseEstimator(const PlantModel& plant, std::unique_ptr<PoseNetwork> network, Normalization normalization,
                       std::unique_ptr<PoseDecoder> decoder);
   // The window follows `prior_mmdeg`; `initial_mmdeg` selects the yaw branch.
-  Pose estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg, const Pose& initial_mmdeg) override;
+  Status estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg, const Pose& initial_mmdeg,
+                  Pose& pose_mmdeg) override;
 
  private:
   std::size_t hall_values_;

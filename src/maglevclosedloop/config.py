@@ -21,7 +21,6 @@ class KalmanConfig:
   (`outputs/experiments/cache/filter_tuning/filter_tuning_seed20261029.json`).
   """
 
-  motion_model: str = "ca"  # "cv" (constant velocity) or "ca" (constant acceleration)
   # True: the prediction adds the acceleration of the achieved wrench (B u, plant model); the acceleration state and Q
   # then model only the unknown part. False: no input model.
   control_input: bool = False
@@ -63,22 +62,13 @@ class NeuralConfig:
 
 
 @dataclass(frozen=True)
-class LowPassConfig:
-  """First-order low-pass on the differenced velocity. Untuned starting value."""
-
-  cutoff_hz: float = 200.0
-
-
-@dataclass(frozen=True)
 class CascadedPidConfig:
-  """Position P loop around a velocity PID loop per axis. Gains are the IMC-tuned values of MagLevWhiteBox."""
+  """Gains of the cascade (position P loop around a velocity PI loop per axis); `imc_cascade_gains` computes them."""
 
-  position_kp_per_s: Axes = (40.0, 40.0, 40.2, 40.2, 40.2, 40.0)
-  velocity_kp: Axes = (0.2598, 0.2598, 0.6049, 0.0380, 0.0380, 0.3458)
-  velocity_ki: Axes = (0.3551, 0.3551, 605.9609, 7.6606, 7.6606, 23.0551)
-  velocity_kd: Axes = (0.0, 0.0, 0.4581, 0.0073, 0.0073, 0.0017)
-  derivative_filter_n: float = 10.0
-  wrench_offset: Axes = (0.0, 0.0, 12.37, 0.0, 0.0, 0.0)  # feed-forward of the z velocity loop operating point
+  position_kp_per_s: Axes
+  velocity_kp: Axes
+  velocity_ki: Axes
+  wrench_offset: Axes  # gravity feed-forward on Fz
 
 
 @dataclass(frozen=True)
@@ -86,7 +76,6 @@ class ImcTuningConfig:
   """IMC design of the cascade (cpp/src/control/imc.cpp): closed velocity loop 1 / (lambda s + 1) per axis.
 
   The position loop is `position_to_velocity_ratio` times slower (MagLevWhiteBox: 25 ms / 5 ms).
-  The controller also feeds the reference velocity forward (`Reference.velocity_mmdeg_per_s`).
   """
 
   # MagLevClosedLoopExperiments `controller_tuning` (candidate "robust"): margins for extra delay and current dynamics.
@@ -94,6 +83,15 @@ class ImcTuningConfig:
   position_to_velocity_ratio: float = 4.0
   # Integral time Ti = min(m / c, ratio * lambda) (SIMC); math.inf: pure IMC, Ti = m / c.
   integral_time_to_lambda_ratio: float = 6.0
+
+
+@dataclass(frozen=True)
+class MotionProfileConfig:
+  """Limits of the point-to-point setpoint generator (PLCopen MC_MoveAbsolute inputs). Untuned starting values."""
+
+  max_velocity_mmdeg_per_s: Axes = (100.0, 100.0, 10.0, 10.0, 10.0, 30.0)
+  acceleration_mmdeg_per_s2: Axes = (1000.0, 1000.0, 200.0, 200.0, 200.0, 300.0)
+  deceleration_mmdeg_per_s2: Axes = (1000.0, 1000.0, 200.0, 200.0, 200.0, 300.0)
 
 
 @dataclass(frozen=True)
@@ -112,6 +110,22 @@ class HalbachActuationConfig:
 
 
 @dataclass(frozen=True)
+class PlausibilityConfig:
+  """Checks of each estimate in the C++ `ControlLoop` (cpp/src/control_loop.cpp). Untuned starting values.
+
+  A failed check rejects the estimate: the loop runs on the filter prediction; after `max_rejected_cycles` rejections
+  in a row it stops with a zero command until reset.
+  """
+
+  max_hall_counts: float = 30000.0  # 1.5 T; above: saturated or broken Hall data
+  xy_margin_mm: float = 0.0  # allowed x and y: the tile grid plus this margin
+  z_range_mm: tuple[float, float] = (-0.5, 10.0)  # z = 0: mover lies on the stator
+  max_tilt_deg: float = 10.0  # |roll|, |pitch|
+  max_innovation: Axes = (2.0, 2.0, 2.0, 2.0, 2.0, 5.0)  # |estimate - filter prediction|, mm and deg
+  max_rejected_cycles: int = 20  # 5 ms at 4 kHz
+
+
+@dataclass(frozen=True)
 class ClosedLoopConfig:
   grid_rows: int = 1
   grid_cols: int = 1
@@ -120,9 +134,10 @@ class ClosedLoopConfig:
     (0.0, (120.0, 120.0, 4.0, 0.0, 0.0, 0.0)),
     (0.05, (122.0, 120.0, 4.0, 0.0, 0.0, 0.0)),
   )
+  # Set: each schedule entry is a target that `move_to` of a trapezoidal motion profile starts at its time.
+  motion_profile: MotionProfileConfig | None = None
   duration_s: float = 0.1
   estimator: str = "gauss_newton"  # "gauss_newton", "neural", or "oracle" (simulator ground truth)
-  motion_filter: str = "kalman"  # pose and velocity for the controller: "kalman", "lowpass" or "difference"
   sensor_noise_std_counts: float = 4.0
   coil_field_in_hall: bool = False  # False: Hall data hold only the mover field (forces are unchanged)
   device: str | None = None  # simulator device; None picks CUDA when available
@@ -130,11 +145,9 @@ class ClosedLoopConfig:
 
   gauss_newton: GaussNewtonConfig = field(default_factory=GaussNewtonConfig)
   neural: NeuralConfig = field(default_factory=NeuralConfig)
-  lowpass: LowPassConfig = field(default_factory=LowPassConfig)
-  # Gains from IMC (controller_tuning); None uses the explicit gains in `controller` (MagLevWhiteBox values).
-  controller_tuning: ImcTuningConfig | None = field(default_factory=ImcTuningConfig)
-  controller: CascadedPidConfig = field(default_factory=CascadedPidConfig)
+  controller_tuning: ImcTuningConfig = field(default_factory=ImcTuningConfig)
   actuation: HalbachActuationConfig = field(default_factory=HalbachActuationConfig)
+  plausibility: PlausibilityConfig = field(default_factory=PlausibilityConfig)
 
   def plant(self) -> SimConfig:
     return SimConfig(

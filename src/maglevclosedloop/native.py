@@ -26,7 +26,8 @@ from .config import (
   HalbachActuationConfig,
   ImcTuningConfig,
   KalmanConfig,
-  LowPassConfig,
+  MotionProfileConfig,
+  PlausibilityConfig,
 )
 from .plant import plant_arrays
 
@@ -56,16 +57,19 @@ class _PlantConfig(ctypes.Structure):
 
 class _KalmanConfig(ctypes.Structure):
   _fields_ = [
-    ("motion_model", ctypes.c_int), ("process_psd", _Axes), ("measurement_std", _Axes),
+    ("process_psd", _Axes), ("measurement_std", _Axes),
     ("initial_rate_std", _Axes), ("initial_acceleration_std", _Axes),
   ]
 
 
 class _CascadedPidConfig(ctypes.Structure):
   _fields_ = [
-    ("position_kp_per_s", _Axes), ("velocity_kp", _Axes), ("velocity_ki", _Axes), ("velocity_kd", _Axes),
-    ("derivative_filter_n", ctypes.c_double), ("wrench_offset", _Axes),
+    ("position_kp_per_s", _Axes), ("velocity_kp", _Axes), ("velocity_ki", _Axes), ("wrench_offset", _Axes),
   ]
+
+
+class _MotionLimits(ctypes.Structure):
+  _fields_ = [("max_velocity", _Axes), ("acceleration", _Axes), ("deceleration", _Axes)]
 
 
 class _ImcTuningConfig(ctypes.Structure):
@@ -82,6 +86,14 @@ class _HalbachActuationConfig(ctypes.Structure):
     ("pole_pair_length_mm", ctypes.c_double), ("coil_ref_offset_mm", ctypes.c_double),
     ("phi_offset_rad", ctypes.c_double * 2), ("force_k_xy_N_per_incr", ctypes.c_double),
     ("force_k_z_poly", ctypes.c_double * 3),
+  ]
+
+
+class _PlausibilityConfig(ctypes.Structure):
+  _fields_ = [
+    ("max_hall_counts", ctypes.c_double), ("x_range_mm", ctypes.c_double * 2), ("y_range_mm", ctypes.c_double * 2),
+    ("z_range_mm", ctypes.c_double * 2), ("max_tilt_deg", ctypes.c_double), ("max_innovation", _Axes),
+    ("max_rejected_cycles", ctypes.c_int),
   ]
 
 
@@ -104,7 +116,9 @@ class _NetworkDescription(ctypes.Structure):
   ]
 
 
-_MOTION_MODELS = {"cv": 0, "ca": 1}
+# C++ `StatusCode` and `Rejection`, in their order.
+STATUS = ("ok", "invalid_argument", "not_initialized", "numerical_failure", "device_error", "estimator_lost")
+REJECTIONS = ("none", "hall_data", "compensation", "estimator", "not_finite", "workspace", "tilt", "innovation")
 _ACTIVATIONS = {"identity": 0, "relu": 1, "gelu": 2, "silu": 3, "elu": 4, "tanh": 5, "leaky_relu": 6}
 _DECODERS = {"direct": 0, "unit_vector": 1}
 _NETWORK_KINDS = {"mlp": 0, "gnn": 1, "set_transformer": 2, "cnn": 3}
@@ -121,8 +135,10 @@ _SIGNATURES = {
   "mlc_last_error": (ctypes.c_char_p, []),
   "mlc_plant_create": (_P, [ctypes.POINTER(_PlantConfig)]),
   "mlc_piecewise_constant_reference_create": (_P, [ctypes.c_int, _double_p, _double_p]),
+  "mlc_trapezoidal_motion_profile_create": (_P, [ctypes.POINTER(_MotionLimits), _double_p]),
+  "mlc_motion_profile_move_to": (ctypes.c_int, [_P, _double_p, ctypes.c_double]),
+  "mlc_motion_profile_done": (ctypes.c_int, [_P, ctypes.c_double, ctypes.POINTER(ctypes.c_int)]),
   "mlc_reference_pose": (ctypes.c_int, [_P, ctypes.c_double, _double_p]),
-  "mlc_reference_velocity": (ctypes.c_int, [_P, ctypes.c_double, _double_p]),
   "mlc_no_coil_field_compensation_create": (_P, []),
   "mlc_compensation_compensate": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p]),
   "mlc_gauss_newton_estimator_create": (_P, [_P, ctypes.c_int, ctypes.c_double]),
@@ -138,14 +154,12 @@ _SIGNATURES = {
   "mlc_oracle_estimator_set_pose": (ctypes.c_int, [_P, _double_p]),
   "mlc_estimator_estimate": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p]),
   "mlc_kalman_filter_create": (_P, [ctypes.POINTER(_KalmanConfig), ctypes.c_double, _P]),
-  "mlc_low_pass_difference_filter_create": (_P, [ctypes.c_double, ctypes.c_double]),
-  "mlc_finite_difference_filter_create": (_P, [ctypes.c_double]),
   "mlc_motion_filter_reset": (ctypes.c_int, [_P, _double_p]),
   "mlc_motion_filter_predict": (ctypes.c_int, [_P, _double_p, _double_p]),
   "mlc_motion_filter_update": (ctypes.c_int, [_P, _double_p, _double_p, _double_p]),
   "mlc_cascaded_pid_controller_create": (_P, [ctypes.POINTER(_CascadedPidConfig), ctypes.c_double]),
   "mlc_controller_reset": (ctypes.c_int, [_P]),
-  "mlc_controller_compute": (ctypes.c_int, [_P, _double_p, _double_p, _double_p, _double_p, _double_p, _double_p]),
+  "mlc_controller_compute": (ctypes.c_int, [_P, _double_p, _double_p, _double_p, _double_p, _double_p]),
   "mlc_halbach_dq_actuation_create": (_P, [_P, ctypes.POINTER(_HalbachActuationConfig)]),
   "mlc_actuation_compute": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p]),
   "mlc_imc_cascade_gains": (ctypes.c_int, [ctypes.POINTER(_ImcTuningConfig), _P, ctypes.POINTER(_CascadedPidConfig)]),
@@ -154,11 +168,24 @@ _SIGNATURES = {
     ctypes.c_int, [ctypes.POINTER(_KalmanConfig), ctypes.c_double, ctypes.POINTER(_CascadedPidConfig), _P, ctypes.POINTER(_KalmanConfig)],
   ),
   "mlc_control_loop_create": (_P, []),
-  "mlc_control_loop_init": (ctypes.c_int, [_P, _P, _P, _P, _P, _P, ctypes.c_int, _double_p]),
+  "mlc_control_loop_init": (
+    ctypes.c_int, [_P, _P, _P, _P, _P, _P, ctypes.c_int, ctypes.POINTER(_PlausibilityConfig), _double_p],
+  ),
   "mlc_control_loop_reset": (ctypes.c_int, [_P, _double_p]),
-  "mlc_control_loop_step": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p, _double_p, _double_p]),
+  "mlc_control_loop_step": (
+    ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p, _double_p, ctypes.POINTER(ctypes.c_int)],
+  ),
+  "mlc_configured_loop_create": (_P, [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, _P]),
+  "mlc_configured_loop_tile_count": (ctypes.c_int, [_P, ctypes.POINTER(ctypes.c_int)]),
+  "mlc_configured_loop_reset": (ctypes.c_int, [_P]),
+  "mlc_configured_loop_step": (
+    ctypes.c_int, [_P, _double_p, _double_p, _double_p, _double_p, _double_p, ctypes.POINTER(ctypes.c_int)],
+  ),
 }
-_DESTROY = ("plant", "reference", "compensation", "estimator", "motion_filter", "controller", "actuation", "control_loop")
+_DESTROY = (
+  "plant", "reference", "compensation", "estimator", "motion_filter", "controller", "actuation", "control_loop",
+  "configured_loop",
+)
 
 
 def _msvc_environment() -> dict[str, str]:
@@ -293,25 +320,44 @@ class PlantModel(_Handle):
     super().__init__(library().mlc_plant_create(ctypes.byref(config)))  # the C++ side copies the arrays
 
 
-class PiecewiseConstantReference(_Handle):
-  """Setpoint steps: each `(start_time_s, pose)` holds until the next one starts."""
-
+class _Reference(_Handle):
   _kind = "reference"
-
-  def __init__(self, schedule) -> None:
-    times = _doubles([time_s for time_s, _ in schedule])
-    poses = _doubles([pose for _, pose in schedule], 6 * len(schedule))
-    super().__init__(library().mlc_piecewise_constant_reference_create(len(schedule), _ptr(times), _ptr(poses)))
 
   def pose_mmdeg(self, time_s: float) -> torch.Tensor:
     pose = _out(6)
     _check(library().mlc_reference_pose(self._handle, time_s, _ptr(pose)))
     return pose
 
-  def velocity_mmdeg_per_s(self, time_s: float) -> torch.Tensor:
-    velocity = _out(6)
-    _check(library().mlc_reference_velocity(self._handle, time_s, _ptr(velocity)))
-    return velocity
+
+class PiecewiseConstantReference(_Reference):
+  """Setpoint steps: each `(start_time_s, pose)` holds until the next one starts."""
+
+  def __init__(self, schedule) -> None:
+    times = _doubles([time_s for time_s, _ in schedule])
+    poses = _doubles([pose for _, pose in schedule], 6 * len(schedule))
+    super().__init__(library().mlc_piecewise_constant_reference_create(len(schedule), _ptr(times), _ptr(poses)))
+
+
+class TrapezoidalMotionProfile(_Reference):
+  """Point-to-point setpoints as PLCopen MC_MoveAbsolute per axis: `move_to` starts a trapezoidal move to a target."""
+
+  def __init__(self, config: MotionProfileConfig, initial_pose_mmdeg) -> None:
+    limits = _MotionLimits(
+      _axes(config.max_velocity_mmdeg_per_s), _axes(config.acceleration_mmdeg_per_s2), _axes(config.deceleration_mmdeg_per_s2),
+    )
+    super().__init__(library().mlc_trapezoidal_motion_profile_create(
+      ctypes.byref(limits), _ptr(_doubles(initial_pose_mmdeg, 6)),
+    ))
+
+  def move_to(self, target_mmdeg, time_s: float) -> None:
+    """Replaces a running move; the setpoint stays continuous in position and velocity."""
+    _check(library().mlc_motion_profile_move_to(self._handle, _ptr(_doubles(target_mmdeg, 6)), time_s))
+
+  def done(self, time_s: float) -> bool:
+    """The setpoint has reached the target (not the mover)."""
+    done = ctypes.c_int()
+    _check(library().mlc_motion_profile_done(self._handle, time_s, ctypes.byref(done)))
+    return bool(done.value)
 
 
 class NoCoilFieldCompensation(_Handle):
@@ -399,33 +445,12 @@ class NeuralPoseEstimator(_Estimator):
 
     `runtime`: "cpu" (C++ MLP; plain MLP with a dual linear head only) or "tensorrt" (all ported kinds).
     """
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    model, weights = _MODEL_DEFAULTS | checkpoint["model"], checkpoint["state_dict"]
-    decoders = {8: "unit_vector", 6: "direct"}
-    if model["output_dim"] not in decoders:
-      raise NotImplementedError(f"No decoding for output_dim {model['output_dim']}")
-    decoder, uz_from_tilt = decoders[model["output_dim"]], checkpoint["data"]["uz_from_tilt"]
     if runtime == "tensorrt":
+      checkpoint, model, weights, decoder, uz_from_tilt = _read_checkpoint(path)
       return cls._tensorrt(plant, model, weights, checkpoint["normalization"], decoder, uz_from_tilt)
     if runtime != "cpu":
       raise ValueError(f"Unknown runtime {runtime!r}")
-    supported = (
-      model["kind"] == "mlp" and model["head_kind"] == "linear" and model["dual_head"] and model["covariance_head"] == "none"
-      and not (model["use_batch_norm"] or model["use_layer_norm"] or model["use_residual_connections"])
-    )
-    if not supported:
-      raise NotImplementedError(f"Network not ported to the CPU runtime: {model['kind']}")
-    hidden = [
-      (weights[f"encoder.hidden_blocks.{i}.linear.weight"], weights[f"encoder.hidden_blocks.{i}.linear.bias"], model["activation"])
-      for i in range(len(model["hidden_dims"]))
-    ]
-    # The translation and orientation heads read the same features, so they stack into one output layer.
-    head = (
-      torch.cat([weights["head.translation.weight"], weights["head.orientation.weight"]]),
-      torch.cat([weights["head.translation.bias"], weights["head.orientation.bias"]]),
-      "identity",
-    )
-    return cls(plant, [*hidden, head], checkpoint["normalization"], decoder, uz_from_tilt)
+    return cls(plant, *cpu_network(path))
 
   @classmethod
   def _tensorrt(cls, plant: SimConfig, model: dict, weights: dict, normalization: dict, decoder: str,
@@ -467,6 +492,46 @@ class NeuralPoseEstimator(_Estimator):
     return estimator
 
 
+def _read_checkpoint(path: str | Path):
+  checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+  model, weights = _MODEL_DEFAULTS | checkpoint["model"], checkpoint["state_dict"]
+  decoders = {8: "unit_vector", 6: "direct"}
+  if model["output_dim"] not in decoders:
+    raise NotImplementedError(f"No decoding for output_dim {model['output_dim']}")
+  return checkpoint, model, weights, decoders[model["output_dim"]], checkpoint["data"]["uz_from_tilt"]
+
+
+class CpuNetwork(NamedTuple):
+  """Network of the C++ CPU MLP: `layers` as `(weight (out, in), bias (out,), activation)`."""
+
+  layers: list
+  normalization: dict
+  decoder: str
+  uz_from_tilt: bool
+
+
+def cpu_network(path: str | Path) -> CpuNetwork:
+  """The CPU MLP of a slim checkpoint (plain MLP with a dual linear head only)."""
+  checkpoint, model, weights, decoder, uz_from_tilt = _read_checkpoint(path)
+  supported = (
+    model["kind"] == "mlp" and model["head_kind"] == "linear" and model["dual_head"] and model["covariance_head"] == "none"
+    and not (model["use_batch_norm"] or model["use_layer_norm"] or model["use_residual_connections"])
+  )
+  if not supported:
+    raise NotImplementedError(f"Network not ported to the CPU runtime: {model['kind']}")
+  hidden = [
+    (weights[f"encoder.hidden_blocks.{i}.linear.weight"], weights[f"encoder.hidden_blocks.{i}.linear.bias"], model["activation"])
+    for i in range(len(model["hidden_dims"]))
+  ]
+  # The translation and orientation heads read the same features, so they stack into one output layer.
+  head = (
+    torch.cat([weights["head.translation.weight"], weights["head.orientation.weight"]]),
+    torch.cat([weights["head.translation.bias"], weights["head.orientation.bias"]]),
+    "identity",
+  )
+  return CpuNetwork([*hidden, head], checkpoint["normalization"], decoder, uz_from_tilt)
+
+
 class _MotionFilter(_Handle):
   _kind = "motion_filter"
 
@@ -481,15 +546,16 @@ class _MotionFilter(_Handle):
     return pose
 
   def update(self, pose_mmdeg) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pose `(6,)` and velocity `(6,)` in mm/s and deg/s from the estimated pose."""
+    """Pose `(6,)` and velocity `(6,)` in mm/s and deg/s from the estimated pose; None (rejected): the prediction."""
     pose, velocity = _out(6), _out(6)
-    _check(library().mlc_motion_filter_update(self._handle, _ptr(_doubles(pose_mmdeg, 6)), _ptr(pose), _ptr(velocity)))
+    measured = None if pose_mmdeg is None else _doubles(pose_mmdeg, 6)
+    _check(library().mlc_motion_filter_update(self._handle, None if measured is None else _ptr(measured), _ptr(pose), _ptr(velocity)))
     return pose, velocity
 
 
 def _kalman_struct(config: KalmanConfig) -> _KalmanConfig:
   return _KalmanConfig(
-    _MOTION_MODELS[config.motion_model], _axes(config.process_psd), _axes(config.measurement_std),
+    _axes(config.process_psd), _axes(config.measurement_std),
     _axes(config.initial_rate_std), _axes(config.initial_acceleration_std),
   )
 
@@ -507,20 +573,9 @@ class LinearKalmanFilter(_MotionFilter):
     ))
 
 
-class LowPassDifferenceFilter(_MotionFilter):
-  def __init__(self, config: LowPassConfig, dt_s: float) -> None:
-    super().__init__(library().mlc_low_pass_difference_filter_create(config.cutoff_hz, dt_s))
-
-
-class FiniteDifferenceFilter(_MotionFilter):
-  def __init__(self, dt_s: float) -> None:
-    super().__init__(library().mlc_finite_difference_filter_create(dt_s))
-
-
 def _pid_struct(config: CascadedPidConfig) -> _CascadedPidConfig:
   return _CascadedPidConfig(
-    _axes(config.position_kp_per_s), _axes(config.velocity_kp), _axes(config.velocity_ki), _axes(config.velocity_kd),
-    config.derivative_filter_n, _axes(config.wrench_offset),
+    _axes(config.position_kp_per_s), _axes(config.velocity_kp), _axes(config.velocity_ki), _axes(config.wrench_offset),
   )
 
 
@@ -533,13 +588,13 @@ class CascadedPidController(_Handle):
   def reset(self) -> None:
     _check(library().mlc_controller_reset(self._handle))
 
-  def compute(self, pose_mmdeg, velocity, reference_mmdeg, reference_velocity, achieved_wrench=None) -> torch.Tensor:
+  def compute(self, pose_mmdeg, velocity, reference_mmdeg, achieved_wrench=None) -> torch.Tensor:
     """Wrench `(6,)`; `achieved_wrench` (None in the first cycle) feeds the anti-windup."""
     achieved = None if achieved_wrench is None else _doubles(achieved_wrench, 6)
     wrench = _out(6)
     _check(library().mlc_controller_compute(
       self._handle, _ptr(_doubles(pose_mmdeg, 6)), _ptr(_doubles(velocity, 6)), _ptr(_doubles(reference_mmdeg, 6)),
-      _ptr(_doubles(reference_velocity, 6)), None if achieved is None else _ptr(achieved), _ptr(wrench),
+      None if achieved is None else _ptr(achieved), _ptr(wrench),
     ))
     return wrench
 
@@ -555,6 +610,7 @@ class HalbachDqActuation(_Handle):
       (ctypes.c_double * 2)(*c.phi_offset_rad), c.force_k_xy_N_per_incr, (ctypes.c_double * 3)(*c.force_k_z_poly),
     )
     self.tile_count = plant.grid.tile_count
+    self.array_size_mm = (plant.grid.cols * plant.grid.tile_size_m * 1000.0, plant.grid.rows * plant.grid.tile_size_m * 1000.0)
     model = PlantModel(plant)
     super().__init__(library().mlc_halbach_dq_actuation_create(model._handle, ctypes.byref(struct)))
 
@@ -575,7 +631,7 @@ def imc_cascade_gains(tuning: ImcTuningConfig, plant: SimConfig) -> CascadedPidC
   _check(library().mlc_imc_cascade_gains(ctypes.byref(struct), model._handle, ctypes.byref(gains)))
   return CascadedPidConfig(
     position_kp_per_s=tuple(gains.position_kp_per_s), velocity_kp=tuple(gains.velocity_kp),
-    velocity_ki=tuple(gains.velocity_ki), velocity_kd=tuple(gains.velocity_kd), wrench_offset=tuple(gains.wrench_offset),
+    velocity_ki=tuple(gains.velocity_ki), wrench_offset=tuple(gains.wrench_offset),
   )
 
 
@@ -597,12 +653,31 @@ def kalman_config_for_controller(config: KalmanConfig, controller: CascadedPidCo
   return dataclasses.replace(config, process_psd=tuple(out.process_psd))
 
 
+def plausibility_struct(config: PlausibilityConfig, array_size_mm) -> _PlausibilityConfig:
+  """The C++ checks; the allowed x and y follow from the tile array size (mm) and the margin."""
+  margin = config.xy_margin_mm
+  return _PlausibilityConfig(
+    config.max_hall_counts, (ctypes.c_double * 2)(-margin, array_size_mm[0] + margin),
+    (ctypes.c_double * 2)(-margin, array_size_mm[1] + margin), (ctypes.c_double * 2)(*config.z_range_mm),
+    config.max_tilt_deg, _axes(config.max_innovation), config.max_rejected_cycles,
+  )
+
+
 class CycleResult(NamedTuple):
-  estimated_pose: torch.Tensor
+  estimated_pose: torch.Tensor  # the filter prediction when no estimate was computed
   filtered_pose: torch.Tensor
   velocity: torch.Tensor
   wrench: torch.Tensor
   achieved_wrench: torch.Tensor
+  status: str  # a name of STATUS; not "ok": the loop has stopped and the command is zero
+  rejection: str  # a name of REJECTIONS
+  rejected_cycles: int  # rejected estimates in a row
+
+
+def _step(function, *arguments, tile_count: int) -> tuple[torch.Tensor, CycleResult]:
+  command, cycle, state = _out(tile_count, 24, 3), _out(5, 6), (ctypes.c_int * 3)()
+  _check(function(*arguments, _ptr(command), _ptr(cycle), state))
+  return command, CycleResult(*cycle, STATUS[state[0]], REJECTIONS[state[1]], state[2])
 
 
 class ControlLoop(_Handle):
@@ -616,23 +691,54 @@ class ControlLoop(_Handle):
     super().__init__(library().mlc_control_loop_create())
     self._stages = ()
 
-  def init(self, compensation, estimator, motion_filter, controller, actuation: HalbachDqActuation, initial_pose_mmdeg) -> None:
+  def init(self, compensation, estimator, motion_filter, controller, actuation: HalbachDqActuation, initial_pose_mmdeg,
+           plausibility: PlausibilityConfig | None = None) -> None:
     self.tile_count = actuation.tile_count
     stages = (compensation, estimator, motion_filter, controller, actuation)
+    checks = plausibility_struct(plausibility or PlausibilityConfig(), actuation.array_size_mm)
     _check(library().mlc_control_loop_init(
-      self._handle, *(stage._handle for stage in stages), self.tile_count, _ptr(_doubles(initial_pose_mmdeg, 6)),
+      self._handle, *(stage._handle for stage in stages), self.tile_count, ctypes.byref(checks),
+      _ptr(_doubles(initial_pose_mmdeg, 6)),
     ))
     self._stages = stages
 
   def reset(self, initial_pose_mmdeg) -> None:
     _check(library().mlc_control_loop_reset(self._handle, _ptr(_doubles(initial_pose_mmdeg, 6))))
 
-  def step(self, hall_counts, coil_currents_abc, reference_mmdeg, reference_velocity) -> tuple[torch.Tensor, CycleResult]:
+  def step(self, hall_counts, coil_currents_abc, reference_mmdeg) -> tuple[torch.Tensor, CycleResult]:
     hall = _doubles(hall_counts, self.tile_count * 150)
     currents = _doubles(coil_currents_abc, self.tile_count * 72)
-    command, cycle = _out(self.tile_count, 24, 3), _out(5, 6)
-    _check(library().mlc_control_loop_step(
-      self._handle, self.tile_count, _ptr(hall), _ptr(currents), _ptr(_doubles(reference_mmdeg, 6)),
-      _ptr(_doubles(reference_velocity, 6)), _ptr(command), _ptr(cycle),
+    return _step(
+      library().mlc_control_loop_step, self._handle, self.tile_count, _ptr(hall), _ptr(currents),
+      _ptr(_doubles(reference_mmdeg, 6)), tile_count=self.tile_count,
+    )
+
+
+class ConfiguredLoop(_Handle):
+  """The C++ `ConfiguredLoop`: the CPU loop built from the files a hardware host loads (`maglevclosedloop.parameters`).
+
+  `network`: the bytes of the network file (only for `estimator = neural`). `step` as `ControlLoop.step`.
+  """
+
+  _kind = "configured_loop"
+
+  def __init__(self, parameters: str, network: bytes | None, compensation) -> None:
+    text = parameters.encode()
+    super().__init__(library().mlc_configured_loop_create(
+      text, len(text), network, 0 if network is None else len(network), compensation._handle,
     ))
-    return command, CycleResult(*cycle)
+    self._compensation = compensation  # the loop does not own it
+    count = ctypes.c_int()
+    _check(library().mlc_configured_loop_tile_count(self._handle, ctypes.byref(count)))
+    self.tile_count = count.value
+
+  def reset(self) -> None:
+    _check(library().mlc_configured_loop_reset(self._handle))
+
+  def step(self, hall_counts, coil_currents_abc, reference_mmdeg) -> tuple[torch.Tensor, CycleResult]:
+    hall = _doubles(hall_counts, self.tile_count * 150)
+    currents = _doubles(coil_currents_abc, self.tile_count * 72)
+    return _step(
+      library().mlc_configured_loop_step, self._handle, _ptr(hall), _ptr(currents), _ptr(_doubles(reference_mmdeg, 6)),
+      tile_count=self.tile_count,
+    )

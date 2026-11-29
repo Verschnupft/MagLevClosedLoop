@@ -6,9 +6,11 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "maglevcontrol/actuation/halbach_dq.hpp"
 #include "maglevcontrol/compensation/passthrough.hpp"
+#include "maglevcontrol/configured_loop.hpp"
 #include "maglevcontrol/control/cascaded_pid.hpp"
 #include "maglevcontrol/control/imc.hpp"
 #include "maglevcontrol/control_loop.hpp"
@@ -17,9 +19,9 @@
 #include "maglevcontrol/estimation/neural.hpp"
 #include "maglevcontrol/estimation/oracle.hpp"
 #include "maglevcontrol/filtering/bandwidth.hpp"
-#include "maglevcontrol/filtering/difference.hpp"
 #include "maglevcontrol/filtering/kalman.hpp"
 #include "maglevcontrol/reference/piecewise_constant.hpp"
+#include "maglevcontrol/reference/trapezoidal_motion.hpp"
 #ifdef MAGLEVCONTROL_HAS_CUDA
 #include "maglevcontrol/estimation/cuda_gauss_newton.hpp"
 #include "maglevcontrol/estimation/tensorrt_network.hpp"
@@ -50,6 +52,9 @@ struct mlc_actuation {
 };
 struct mlc_control_loop {
   mc::ControlLoop loop;
+};
+struct mlc_configured_loop {
+  mc::ConfiguredLoop loop;
 };
 
 namespace {
@@ -83,6 +88,18 @@ T& require(T* pointer) {
   return *pointer;
 }
 
+void ok(const mc::Status& status) {
+  if (!status.ok()) throw std::runtime_error(status.message);
+}
+
+// A new stage whose constructor checks passed.
+template <class T, class... Args>
+std::shared_ptr<T> make_stage(Args&&... args) {
+  auto stage = std::make_shared<T>(std::forward<Args>(args)...);
+  ok(stage->status());
+  return stage;
+}
+
 template <std::size_t N>
 std::array<double, N> to_array(const double* values) {
   require(values);
@@ -98,8 +115,6 @@ void copy_out(const std::array<double, N>& values, double* out) {
 
 mc::KalmanConfig to_kalman(const mlc_kalman_config& c) {
   mc::KalmanConfig config;
-  config.motion_model =
-      c.motion_model == MLC_CONSTANT_VELOCITY ? mc::MotionModel::kConstantVelocity : mc::MotionModel::kConstantAcceleration;
   config.process_psd = to_array<6>(c.process_psd);
   config.measurement_std = to_array<6>(c.measurement_std);
   config.initial_rate_std = to_array<6>(c.initial_rate_std);
@@ -109,7 +124,6 @@ mc::KalmanConfig to_kalman(const mlc_kalman_config& c) {
 
 mlc_kalman_config from_kalman(const mc::KalmanConfig& config) {
   mlc_kalman_config c{};
-  c.motion_model = config.motion_model == mc::MotionModel::kConstantVelocity ? MLC_CONSTANT_VELOCITY : MLC_CONSTANT_ACCELERATION;
   copy_out(config.process_psd, c.process_psd);
   copy_out(config.measurement_std, c.measurement_std);
   copy_out(config.initial_rate_std, c.initial_rate_std);
@@ -122,8 +136,6 @@ mc::CascadedPidConfig to_pid(const mlc_cascaded_pid_config& c) {
   config.position_kp_per_s = to_array<6>(c.position_kp_per_s);
   config.velocity_kp = to_array<6>(c.velocity_kp);
   config.velocity_ki = to_array<6>(c.velocity_ki);
-  config.velocity_kd = to_array<6>(c.velocity_kd);
-  config.derivative_filter_n = c.derivative_filter_n;
   config.wrench_offset = to_array<6>(c.wrench_offset);
   return config;
 }
@@ -144,6 +156,7 @@ mc::Activation to_activation(int activation) {
 mlc_estimator* make_neural_estimator(const mlc_plant* plant, std::unique_ptr<mc::PoseNetwork> network,
                                      const float* input_mean, const float* input_std, const float* output_mean,
                                      const float* output_std, int decoder, int uz_from_tilt) {
+  ok(network->status());
   const std::size_t inputs = network->input_dim(), outputs = network->output_dim();
   mc::Normalization normalization{{&require(input_mean), input_mean + inputs},
                                   {&require(input_std), input_std + inputs},
@@ -156,8 +169,8 @@ mlc_estimator* make_neural_estimator(const mlc_plant* plant, std::unique_ptr<mc:
     pose_decoder = std::make_unique<mc::UnitVectorPoseDecoder>(uz_from_tilt != 0);
   else
     throw std::invalid_argument("unknown decoder");
-  return new mlc_estimator{std::make_shared<mc::NeuralPoseEstimator>(require(plant).model, std::move(network),
-                                                                     std::move(normalization), std::move(pose_decoder))};
+  return new mlc_estimator{make_stage<mc::NeuralPoseEstimator>(require(plant).model, std::move(network),
+                                                               std::move(normalization), std::move(pose_decoder))};
 }
 
 #ifdef MAGLEVCONTROL_HAS_CUDA
@@ -200,6 +213,30 @@ std::size_t tiles(int tile_count) {
   return static_cast<std::size_t>(tile_count);
 }
 
+// One cycle of a ControlLoop or ConfiguredLoop. A stopped loop is a cycle result, not an error of the call.
+template <class Loop>
+void step_loop(Loop& loop, std::span<const double> hall, std::span<const double> currents, const double* reference,
+               std::span<double> command, double* cycle_out, int* state_out) {
+  mc::CycleResult result{};
+  const mc::Status status = loop.step(hall, currents, to_array<6>(reference), command, result);
+  if (status.code == mc::StatusCode::kInvalidArgument || status.code == mc::StatusCode::kNotInitialized) ok(status);
+  last_error = status.message;
+  double* out = &require(cycle_out);
+  for (const auto* values : {&result.estimated_pose, &result.filtered_pose, &result.velocity, &result.wrench,
+                             &result.achieved_wrench})
+    out = std::copy(values->begin(), values->end(), out);
+  int* state = &require(state_out);
+  state[0] = static_cast<int>(status.code);
+  state[1] = static_cast<int>(result.rejection);
+  state[2] = result.rejected_cycles;
+}
+
+mc::TrapezoidalMotionProfile& motion_profile(const mlc_reference* reference) {
+  auto* profile = dynamic_cast<mc::TrapezoidalMotionProfile*>(require(reference).stage.get());
+  if (!profile) throw std::invalid_argument("reference is not a motion profile");
+  return *profile;
+}
+
 }  // namespace
 
 extern "C" {
@@ -233,7 +270,7 @@ mlc_plant* mlc_plant_create(const mlc_plant_config* config) {
     model.gravity_m_s2 = to_array<3>(c.gravity_m_s2);
     model.com_offset_local_m = to_array<3>(c.com_offset_local_m);
     model.dt_s = c.dt_s;
-    model.validate();
+    ok(model.validate());
     return new mlc_plant{std::move(model)};
   });
 }
@@ -243,14 +280,24 @@ mlc_reference* mlc_piecewise_constant_reference_create(int count, const double* 
   return guarded_create<mlc_reference>([&] {
     std::vector<std::pair<double, mc::Pose>> schedule;
     for (int i = 0; i < count; ++i) schedule.emplace_back(require(times_s + i), to_array<6>(poses + 6 * i));
-    return new mlc_reference{std::make_shared<mc::PiecewiseConstantReference>(std::move(schedule))};
+    return new mlc_reference{make_stage<mc::PiecewiseConstantReference>(std::move(schedule))};
   });
+}
+mlc_reference* mlc_trapezoidal_motion_profile_create(const mlc_motion_limits* limits, const double* initial_pose) {
+  return guarded_create<mlc_reference>([&] {
+    const auto& l = require(limits);
+    const mc::MotionLimits config{to_array<6>(l.max_velocity), to_array<6>(l.acceleration), to_array<6>(l.deceleration)};
+    return new mlc_reference{make_stage<mc::TrapezoidalMotionProfile>(config, to_array<6>(initial_pose))};
+  });
+}
+int mlc_motion_profile_move_to(mlc_reference* reference, const double* target, double time_s) {
+  return guarded([&] { motion_profile(reference).move_to(to_array<6>(target), time_s); });
+}
+int mlc_motion_profile_done(const mlc_reference* reference, double time_s, int* done_out) {
+  return guarded([&] { require(done_out) = motion_profile(reference).done(time_s) ? 1 : 0; });
 }
 int mlc_reference_pose(const mlc_reference* reference, double time_s, double* pose_out) {
   return guarded([&] { copy_out(require(reference).stage->pose_mmdeg(time_s), pose_out); });
-}
-int mlc_reference_velocity(const mlc_reference* reference, double time_s, double* velocity_out) {
-  return guarded([&] { copy_out(require(reference).stage->velocity_mmdeg_per_s(time_s), velocity_out); });
 }
 void mlc_reference_destroy(mlc_reference* reference) { delete reference; }
 
@@ -261,8 +308,8 @@ int mlc_compensation_compensate(mlc_compensation* compensation, int tile_count, 
                                 const double* coil_currents_abc, double* compensated_out) {
   return guarded([&] {
     const std::size_t hall = tiles(tile_count) * mc::kHallValuesPerTile, coils = tiles(tile_count) * mc::kCoilValuesPerTile;
-    require(compensation).stage->compensate({&require(hall_counts), hall}, {&require(coil_currents_abc), coils},
-                                            {&require(compensated_out), hall});
+    ok(require(compensation).stage->compensate({&require(hall_counts), hall}, {&require(coil_currents_abc), coils},
+                                               {&require(compensated_out), hall}));
   });
 }
 void mlc_compensation_destroy(mlc_compensation* compensation) { delete compensation; }
@@ -271,8 +318,8 @@ mlc_estimator* mlc_gauss_newton_estimator_create(const mlc_plant* plant, int max
   return guarded_create<mlc_estimator>([&] {
     const mc::GaussNewtonConfig config{max_iterations, step_tolerance, false};
     const mc::PlantModel& model = require(plant).model;
-    return new mlc_estimator{std::make_shared<mc::GaussNewtonPoseEstimator>(
-        model, config, std::make_unique<mc::CuboidHallFieldModel>(model))};
+    return new mlc_estimator{
+        make_stage<mc::GaussNewtonPoseEstimator>(model, config, std::make_unique<mc::CuboidHallFieldModel>(model))};
   });
 }
 mlc_estimator* mlc_neural_estimator_create(const mlc_plant* plant, int layer_count, const mlc_dense_layer* layers,
@@ -307,7 +354,7 @@ mlc_estimator* mlc_cuda_gauss_newton_estimator_create(const mlc_plant* plant, in
   return guarded_create<mlc_estimator>([&]() -> mlc_estimator* {
 #ifdef MAGLEVCONTROL_HAS_CUDA
     const mc::GaussNewtonConfig config{max_iterations, step_tolerance, fast_field != 0};
-    return new mlc_estimator{std::make_shared<mc::CudaGaussNewtonPoseEstimator>(require(plant).model, config)};
+    return new mlc_estimator{make_stage<mc::CudaGaussNewtonPoseEstimator>(require(plant).model, config)};
 #else
     (void)plant, (void)max_iterations, (void)step_tolerance, (void)fast_field;
     throw std::runtime_error("maglevcontrol was built without CUDA (MAGLEVCONTROL_CUDA=OFF)");
@@ -344,7 +391,9 @@ int mlc_estimator_estimate(mlc_estimator* estimator, int tile_count, const doubl
                            const double* initial, double* pose_out) {
   return guarded([&] {
     const std::span<const double> hall(&require(hall_counts), tiles(tile_count) * mc::kHallValuesPerTile);
-    copy_out(require(estimator).stage->estimate(hall, to_array<6>(prior), to_array<6>(initial)), pose_out);
+    mc::Pose pose{};
+    ok(require(estimator).stage->estimate(hall, to_array<6>(prior), to_array<6>(initial), pose));
+    copy_out(pose, pose_out);
   });
 }
 void mlc_estimator_destroy(mlc_estimator* estimator) { delete estimator; }
@@ -352,17 +401,8 @@ void mlc_estimator_destroy(mlc_estimator* estimator) { delete estimator; }
 mlc_motion_filter* mlc_kalman_filter_create(const mlc_kalman_config* config, double dt_s, const mlc_plant* plant) {
   return guarded_create<mlc_motion_filter>([&] {
     const mc::PlantModel* model = plant == nullptr ? nullptr : &plant->model;  // the filter copies what it needs
-    return new mlc_motion_filter{std::make_shared<mc::LinearKalmanFilter>(to_kalman(require(config)), dt_s, model)};
+    return new mlc_motion_filter{make_stage<mc::LinearKalmanFilter>(to_kalman(require(config)), dt_s, model)};
   });
-}
-mlc_motion_filter* mlc_low_pass_difference_filter_create(double cutoff_hz, double dt_s) {
-  return guarded_create<mlc_motion_filter>([&] {
-    return new mlc_motion_filter{std::make_shared<mc::LowPassDifferenceFilter>(mc::LowPassConfig{cutoff_hz}, dt_s)};
-  });
-}
-mlc_motion_filter* mlc_finite_difference_filter_create(double dt_s) {
-  return guarded_create<mlc_motion_filter>(
-      [&] { return new mlc_motion_filter{std::make_shared<mc::FiniteDifferenceFilter>(dt_s)}; });
 }
 int mlc_motion_filter_reset(mlc_motion_filter* filter, const double* initial_pose) {
   return guarded([&] { require(filter).stage->reset(to_array<6>(initial_pose)); });
@@ -376,7 +416,8 @@ int mlc_motion_filter_predict(mlc_motion_filter* filter, const double* input_wre
 }
 int mlc_motion_filter_update(mlc_motion_filter* filter, const double* pose, double* pose_out, double* velocity_out) {
   return guarded([&] {
-    const mc::MotionEstimate estimate = require(filter).stage->update(to_array<6>(pose));
+    const std::optional<mc::Pose> measurement = pose == nullptr ? std::nullopt : std::optional<mc::Pose>(to_array<6>(pose));
+    const mc::MotionEstimate estimate = require(filter).stage->update(measurement);
     copy_out(estimate.pose, pose_out);
     copy_out(estimate.velocity, velocity_out);
   });
@@ -385,19 +426,17 @@ void mlc_motion_filter_destroy(mlc_motion_filter* filter) { delete filter; }
 
 mlc_controller* mlc_cascaded_pid_controller_create(const mlc_cascaded_pid_config* config, double dt_s) {
   return guarded_create<mlc_controller>(
-      [&] { return new mlc_controller{std::make_shared<mc::CascadedPidController>(to_pid(require(config)), dt_s)}; });
+      [&] { return new mlc_controller{make_stage<mc::CascadedPidController>(to_pid(require(config)), dt_s)}; });
 }
 int mlc_controller_reset(mlc_controller* controller) {
   return guarded([&] { require(controller).stage->reset(); });
 }
 int mlc_controller_compute(mlc_controller* controller, const double* pose, const double* velocity,
-                           const double* reference, const double* reference_velocity, const double* achieved_wrench,
-                           double* wrench_out) {
+                           const double* reference, const double* achieved_wrench, double* wrench_out) {
   return guarded([&] {
     std::optional<mc::Wrench> achieved;
     if (achieved_wrench != nullptr) achieved = to_array<6>(achieved_wrench);
-    copy_out(require(controller).stage->compute(to_array<6>(pose), to_array<6>(velocity), to_array<6>(reference),
-                                                to_array<6>(reference_velocity), achieved),
+    copy_out(require(controller).stage->compute(to_array<6>(pose), to_array<6>(velocity), to_array<6>(reference), achieved),
              wrench_out);
   });
 }
@@ -416,14 +455,16 @@ mlc_actuation* mlc_halbach_dq_actuation_create(const mlc_plant* plant, const mlc
     actuation.phi_offset_rad = to_array<2>(c.phi_offset_rad);
     actuation.force_k_xy_N_per_incr = c.force_k_xy_N_per_incr;
     actuation.force_k_z_poly = to_array<3>(c.force_k_z_poly);
-    return new mlc_actuation{std::make_shared<mc::HalbachDqActuation>(require(plant).model, actuation)};
+    return new mlc_actuation{make_stage<mc::HalbachDqActuation>(require(plant).model, actuation)};
   });
 }
 int mlc_actuation_compute(mlc_actuation* actuation, int tile_count, const double* wrench, const double* pose,
                           double* command_out, double* achieved_wrench_out) {
   return guarded([&] {
     const std::span<double> command(&require(command_out), tiles(tile_count) * mc::kCoilValuesPerTile);
-    copy_out(require(actuation).stage->compute(to_array<6>(wrench), to_array<6>(pose), command), achieved_wrench_out);
+    mc::Wrench achieved{};
+    ok(require(actuation).stage->compute(to_array<6>(wrench), to_array<6>(pose), command, achieved));
+    copy_out(achieved, achieved_wrench_out);
   });
 }
 void mlc_actuation_destroy(mlc_actuation* actuation) { delete actuation; }
@@ -438,8 +479,6 @@ int mlc_imc_cascade_gains(const mlc_imc_tuning_config* tuning, const mlc_plant* 
     copy_out(gains.position_kp_per_s, out.position_kp_per_s);
     copy_out(gains.velocity_kp, out.velocity_kp);
     copy_out(gains.velocity_ki, out.velocity_ki);
-    copy_out(gains.velocity_kd, out.velocity_kd);
-    out.derivative_filter_n = gains.derivative_filter_n;
     copy_out(gains.wrench_offset, out.wrench_offset);
   });
 }
@@ -462,32 +501,59 @@ mlc_control_loop* mlc_control_loop_create(void) {
 }
 int mlc_control_loop_init(mlc_control_loop* loop, mlc_compensation* compensation, mlc_estimator* estimator,
                           mlc_motion_filter* motion_filter, mlc_controller* controller, mlc_actuation* actuation,
-                          int tile_count, const double* initial_pose) {
+                          int tile_count, const mlc_plausibility_config* plausibility, const double* initial_pose) {
   return guarded([&] {
-    require(loop).loop.init(*require(compensation).stage, *require(estimator).stage, *require(motion_filter).stage,
-                            *require(controller).stage, *require(actuation).stage,
-                            tiles(tile_count) * mc::kHallValuesPerTile, to_array<6>(initial_pose));
+    const auto& p = require(plausibility);
+    const mc::PlausibilityConfig config{p.max_hall_counts, to_array<2>(p.x_range_mm), to_array<2>(p.y_range_mm),
+                                        to_array<2>(p.z_range_mm), p.max_tilt_deg, to_array<6>(p.max_innovation),
+                                        p.max_rejected_cycles};
+    ok(require(loop).loop.init(*require(compensation).stage, *require(estimator).stage, *require(motion_filter).stage,
+                               *require(controller).stage, *require(actuation).stage,
+                               tiles(tile_count) * mc::kHallValuesPerTile, config, to_array<6>(initial_pose)));
   });
 }
 int mlc_control_loop_reset(mlc_control_loop* loop, const double* initial_pose) {
-  return guarded([&] { require(loop).loop.reset(to_array<6>(initial_pose)); });
+  return guarded([&] { ok(require(loop).loop.reset(to_array<6>(initial_pose))); });
 }
 int mlc_control_loop_step(mlc_control_loop* loop, int tile_count, const double* hall_counts,
-                          const double* coil_currents_abc, const double* reference, const double* reference_velocity,
-                          double* command_out, double* cycle_out) {
+                          const double* coil_currents_abc, const double* reference, double* command_out,
+                          double* cycle_out, int* state_out) {
   return guarded([&] {
     const std::size_t n = tiles(tile_count);
-    const std::span<const double> hall(&require(hall_counts), n * mc::kHallValuesPerTile);
-    const std::span<const double> currents(&require(coil_currents_abc), n * mc::kCoilValuesPerTile);
-    const std::span<double> command(&require(command_out), n * mc::kCoilValuesPerTile);
-    const mc::CycleResult result =
-        require(loop).loop.step(hall, currents, to_array<6>(reference), to_array<6>(reference_velocity), command);
-    double* out = &require(cycle_out);
-    for (const auto* values : {&result.estimated_pose, &result.filtered_pose, &result.velocity, &result.wrench,
-                               &result.achieved_wrench})
-      out = std::copy(values->begin(), values->end(), out);
+    require(loop);
+    step_loop(loop->loop, {&require(hall_counts), n * mc::kHallValuesPerTile},
+              {&require(coil_currents_abc), n * mc::kCoilValuesPerTile}, reference,
+              {&require(command_out), n * mc::kCoilValuesPerTile}, cycle_out, state_out);
   });
 }
 void mlc_control_loop_destroy(mlc_control_loop* loop) { delete loop; }
+
+mlc_configured_loop* mlc_configured_loop_create(const char* parameters, size_t parameters_size,
+                                                const unsigned char* network, size_t network_size,
+                                                mlc_compensation* compensation) {
+  return guarded_create<mlc_configured_loop>([&] {
+    auto created = std::make_unique<mlc_configured_loop>();
+    const std::span<const unsigned char> network_bytes =
+        network == nullptr ? std::span<const unsigned char>() : std::span<const unsigned char>(network, network_size);
+    ok(created->loop.init({&require(parameters), parameters_size}, network_bytes, *require(compensation).stage));
+    return created.release();
+  });
+}
+int mlc_configured_loop_tile_count(const mlc_configured_loop* loop, int* tile_count_out) {
+  return guarded([&] { require(tile_count_out) = static_cast<int>(require(loop).loop.plant().tile_count()); });
+}
+int mlc_configured_loop_reset(mlc_configured_loop* loop) {
+  return guarded([&] { ok(require(loop).loop.reset()); });
+}
+int mlc_configured_loop_step(mlc_configured_loop* loop, const double* hall_counts, const double* coil_currents_abc,
+                             const double* reference, double* command_out, double* cycle_out, int* state_out) {
+  return guarded([&] {
+    const std::size_t n = require(loop).loop.plant().tile_count();
+    step_loop(loop->loop, {&require(hall_counts), n * mc::kHallValuesPerTile},
+              {&require(coil_currents_abc), n * mc::kCoilValuesPerTile}, reference,
+              {&require(command_out), n * mc::kCoilValuesPerTile}, cycle_out, state_out);
+  });
+}
+void mlc_configured_loop_destroy(mlc_configured_loop* loop) { delete loop; }
 
 }  // extern "C"

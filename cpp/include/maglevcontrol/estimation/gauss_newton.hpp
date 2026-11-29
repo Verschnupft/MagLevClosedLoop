@@ -18,7 +18,8 @@ class GaussNewtonPoseEstimator final : public PoseEstimator {
 
   GaussNewtonPoseEstimator(const PlantModel& plant, const GaussNewtonConfig& config,
                            std::unique_ptr<HallFieldModel> field_model);
-  Pose estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg, const Pose& initial_mmdeg) override;
+  Status estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg, const Pose& initial_mmdeg,
+                  Pose& pose_mmdeg) override;
 
  private:
   GaussNewtonConfig config_;

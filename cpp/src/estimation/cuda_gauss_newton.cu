@@ -556,8 +556,21 @@ CudaGaussNewtonPoseEstimator::CudaGaussNewtonPoseEstimator(const PlantModel& pla
       hall_values_(plant.sensor_positions_m.size() * 3),
       half_array_mm_{plant.array_width_m() * 500.0, plant.array_height_m() * 500.0},
       device_(std::make_unique<Device>()) {
-  plant.validate();
-  if (config.max_iterations < 1) throw std::invalid_argument("max_iterations must be at least 1");
+  if (!require(window_.status()) || !require(config.max_iterations >= 1, "max_iterations must be at least 1")) return;
+  try {
+    create_device(plant, config);
+  } catch (const std::exception& error) {
+    device_error(error.what());
+  }
+}
+
+Status CudaGaussNewtonPoseEstimator::device_error(const char* what) {
+  error_ = what;
+  status_ = {StatusCode::kDeviceError, error_.c_str()};
+  return status_;
+}
+
+void CudaGaussNewtonPoseEstimator::create_device(const PlantModel& plant, const GaussNewtonConfig& config) {
   std::vector<DeviceMagnet> magnets;
   for (const auto& m : plant.magnets) {
     DeviceMagnet d{};
@@ -618,9 +631,10 @@ CudaGaussNewtonPoseEstimator::CudaGaussNewtonPoseEstimator(const PlantModel& pla
 
 CudaGaussNewtonPoseEstimator::~CudaGaussNewtonPoseEstimator() = default;
 
-Pose CudaGaussNewtonPoseEstimator::estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg,
-                                            const Pose& initial_mmdeg) {
-  if (hall_counts.size() != hall_values_) throw std::invalid_argument("Hall data size does not match the grid");
+Status CudaGaussNewtonPoseEstimator::estimate(std::span<const double> hall_counts, const Pose& prior_mmdeg,
+                                              const Pose& initial_mmdeg, Pose& pose_mmdeg) {
+  if (!status_.ok()) return status_;
+  if (hall_counts.size() != hall_values_) return {StatusCode::kInvalidArgument, "Hall data size does not match the grid"};
   const SensorWindow::Selection window = window_.select(prior_mmdeg[0], prior_mmdeg[1]);
   EstimateInput& input = *device_->host_input;
   for (std::size_t s = 0; s < kSensorsPerTile; ++s) {
@@ -635,13 +649,18 @@ Pose CudaGaussNewtonPoseEstimator::estimate(std::span<const double> hall_counts,
   input.state.done = 0;
   input.state.status = 0;
   rotation_with_derivatives(pose0 + 3, input.rotation, input.rotation_d);
-  check(cudaGraphLaunch(device_->graph, device_->stream), "cudaGraphLaunch");
-  spin_wait(device_->stream, "Gauss-Newton on the GPU");
+  try {
+    check(cudaGraphLaunch(device_->graph, device_->stream), "cudaGraphLaunch");
+    spin_wait(device_->stream, "Gauss-Newton on the GPU");
+  } catch (const std::exception& error) {
+    return device_error(error.what());
+  }
   const State& state = *device_->host_state;
-  if (state.status != 0) throw std::runtime_error("rank-deficient Jacobian");
+  if (state.status != 0) return {StatusCode::kNumericalFailure, "rank-deficient Jacobian"};
   const double* pose = state.pose;
-  return {pose[0] * 1000.0 + half_array_mm_[0], pose[1] * 1000.0 + half_array_mm_[1], pose[2] * 1000.0,
-          rad_to_deg(pose[3]),       rad_to_deg(pose[4]),       rad_to_deg(pose[5])};
+  pose_mmdeg = {pose[0] * 1000.0 + half_array_mm_[0], pose[1] * 1000.0 + half_array_mm_[1], pose[2] * 1000.0,
+                rad_to_deg(pose[3]),       rad_to_deg(pose[4]),       rad_to_deg(pose[5])};
+  return {};
 }
 
 }  // namespace maglevcontrol

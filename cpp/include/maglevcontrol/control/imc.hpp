@@ -13,7 +13,7 @@
 // limited: Ti = min(m / c, integral_time_to_lambda_ratio * lambda), ki = kp / Ti.
 namespace maglevcontrol {
 
-// PI gains only (kd = 0, so `derivative_filter_n` has no effect); gravity feed-forward on Fz.
+// PI gains; gravity feed-forward on Fz.
 CascadedPidConfig imc_cascade_gains(const ImcTuningConfig& tuning, const PlantModel& plant);
 
 }  // namespace maglevcontrol

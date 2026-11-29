@@ -3,7 +3,6 @@
 #include <cmath>
 #include <limits>
 #include <map>
-#include <stdexcept>
 #include <utility>
 
 namespace maglevcontrol {
@@ -22,14 +21,20 @@ Key lattice_key(double x_mm, double y_mm) {
 
 }  // namespace
 
-void PlantModel::validate() const {
+Status PlantModel::validate() const {
+  const auto invalid = [](const char* message) { return Status{StatusCode::kInvalidArgument, message}; };
+  if (grid_rows < 1 || grid_cols < 1) return invalid("grid must have at least one tile");
   const std::size_t tiles = tile_count();
-  if (grid_rows < 1 || grid_cols < 1) throw std::invalid_argument("grid must have at least one tile");
-  if (sensor_positions_m.size() != tiles * kSensorsPerTile) throw std::invalid_argument("expected 50 sensors per tile");
+  if (sensor_positions_m.size() != tiles * kSensorsPerTile) return invalid("expected 50 sensors per tile");
   if (coil_centers_m.size() != tiles * kCoilsPerTile || coil_is_x.size() != tiles * kCoilsPerTile)
-    throw std::invalid_argument("expected 24 coils per tile");
-  if (magnets.empty()) throw std::invalid_argument("mover has no magnets");
-  if (!(dt_s > 0.0)) throw std::invalid_argument("dt_s must be positive");
+    return invalid("expected 24 coils per tile");
+  if (magnets.empty()) return invalid("mover has no magnets");
+  if (!(dt_s > 0.0)) return invalid("dt_s must be positive");
+  if (!(tile_size_m > 0.0 && counts_per_tesla > 0.0 && coil_limit_incr > 0.0 && mover_mass_kg > 0.0))
+    return invalid("tile size, counts per tesla, coil limit and mass must be positive");
+  for (const double inertia : inertia_kg_m2)
+    if (!(inertia > 0.0)) return invalid("inertia must be positive");
+  return {};
 }
 
 Vec2 global_xy_to_world_m(const PlantModel& plant, double x_mm, double y_mm) {
@@ -38,7 +43,7 @@ Vec2 global_xy_to_world_m(const PlantModel& plant, double x_mm, double y_mm) {
 
 SensorWindow::SensorWindow(const PlantModel& plant)
     : shifts_x_((plant.grid_cols - 1) * kShiftsPerTile), shifts_y_((plant.grid_rows - 1) * kShiftsPerTile) {
-  plant.validate();
+  if (!require(plant.validate())) return;
   const double half_x_mm = plant.array_width_m() * 500.0, half_y_mm = plant.array_height_m() * 500.0;
   const double tile_mm = plant.tile_size_m * 1000.0;
   std::map<Key, std::size_t> index_of;
@@ -59,7 +64,7 @@ SensorWindow::SensorWindow(const PlantModel& plant)
       base[s] = lattice_key(x_mm, y_mm);
     }
   }
-  if (!found) throw std::invalid_argument("no tile at the lower-left array corner");
+  if (!require(found, "no tile at the lower-left array corner")) return;
 
   indices_.resize(static_cast<std::size_t>(shifts_x_ + 1) * static_cast<std::size_t>(shifts_y_ + 1));
   for (int b = 0; b <= shifts_y_; ++b) {
@@ -68,7 +73,7 @@ SensorWindow::SensorWindow(const PlantModel& plant)
       auto& window = indices_[static_cast<std::size_t>(b) * (shifts_x_ + 1) + a];
       for (std::size_t s = 0; s < kSensorsPerTile; ++s) {
         const auto it = index_of.find({base[s].first + 2 * a, base[s].second + 2 * b});
-        if (it == index_of.end()) throw std::invalid_argument("sensor lattice does not repeat across tiles");
+        if (!require(it != index_of.end(), "sensor lattice does not repeat across tiles")) return;
         window[s] = it->second;
       }
     }

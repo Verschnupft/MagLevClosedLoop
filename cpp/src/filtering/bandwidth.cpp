@@ -18,7 +18,7 @@ Axes velocity_loop_bandwidth_rad_s(const CascadedPidConfig& controller, const Pl
 }
 
 Axes process_psd_for_bandwidth(const Axes& bandwidth_rad_s, const KalmanConfig& config, double dt_s) {
-  const int order = config.motion_model == MotionModel::kConstantVelocity ? 2 : 3;
+  constexpr int order = 3;  // constant-acceleration model
   const double max_bandwidth = kMaxBandwidthFractionOfNyquist * std::numbers::pi / dt_s;
   Axes psd{};
   for (std::size_t i = 0; i < 6; ++i) {

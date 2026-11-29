@@ -308,6 +308,20 @@ struct TensorRtNetwork::Engine {
 };
 
 TensorRtNetwork::TensorRtNetwork(const NetworkDescription& description) : engine_(std::make_unique<Engine>()) {
+  try {
+    build(description);
+  } catch (const std::exception& error) {
+    device_error(error.what());
+  }
+}
+
+Status TensorRtNetwork::device_error(const char* what) {
+  error_ = what;
+  status_ = {StatusCode::kDeviceError, error_.c_str()};
+  return status_;
+}
+
+void TensorRtNetwork::build(const NetworkDescription& description) {
   std::unique_ptr<nvinfer1::IHostMemory> plan;
   {
     std::unique_ptr<nvinfer1::IBuilder> builder(&created(nvinfer1::createInferBuilder(logger()), "createInferBuilder"));
@@ -356,17 +370,19 @@ TensorRtNetwork::TensorRtNetwork(const NetworkDescription& description) : engine
 
 TensorRtNetwork::~TensorRtNetwork() = default;
 
-std::span<const float> TensorRtNetwork::forward(std::span<const float> input) {
-  if (input.size() != input_dim()) throw std::invalid_argument("network input has the wrong size");
+Status TensorRtNetwork::forward(std::span<const float> input, std::span<const float>& output) {
+  if (!status_.ok()) return status_;
+  if (input.size() != input_dim()) return {StatusCode::kInvalidArgument, "network input has the wrong size"};
   Engine& e = *engine_;
   std::memcpy(e.host_input, input.data(), input.size() * sizeof(float));
-  check(cudaGraphLaunch(e.graph, e.stream), "cudaGraphLaunch");
+  cudaError_t status = cudaGraphLaunch(e.graph, e.stream);
   // Busy-wait: lower and steadier latency than a blocking synchronize (the loop waits for the result anyway).
-  cudaError_t status;
-  while ((status = cudaStreamQuery(e.stream)) == cudaErrorNotReady) {
-  }
-  check(status, "TensorRT inference");
-  return {e.host_output, output_dim_};
+  if (status == cudaSuccess)
+    while ((status = cudaStreamQuery(e.stream)) == cudaErrorNotReady) {
+    }
+  if (status != cudaSuccess) return device_error((std::string("TensorRT inference: ") + cudaGetErrorString(status)).c_str());
+  output = {e.host_output, output_dim_};
+  return {};
 }
 
 }  // namespace maglevcontrol

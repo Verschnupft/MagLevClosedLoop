@@ -9,7 +9,7 @@
 namespace maglevcontrol {
 
 // Forward model of the mover field at the Hall sensors, for model-based estimators.
-class HallFieldModel {
+class HallFieldModel : public Checked {
  public:
   static constexpr std::size_t kWindowValues = kSensorsPerTile * 3;
 

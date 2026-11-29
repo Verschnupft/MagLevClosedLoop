@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "maglevcontrol/status.hpp"
 #include "maglevcontrol/types.hpp"
 
 namespace maglevcontrol {
@@ -38,8 +39,8 @@ struct PlantModel {
   std::size_t tile_count() const { return static_cast<std::size_t>(grid_rows) * static_cast<std::size_t>(grid_cols); }
   double array_width_m() const { return grid_cols * tile_size_m; }
   double array_height_m() const { return grid_rows * tile_size_m; }
-  // Throws std::invalid_argument when the array sizes do not match the grid.
-  void validate() const;
+  // Array sizes against the grid and positive physical constants.
+  Status validate() const;
 };
 
 // Global array coordinates in mm to world metres.
@@ -48,7 +49,7 @@ Vec2 global_xy_to_world_m(const PlantModel& plant, double x_mm, double y_mm);
 // The single-tile 50-sensor window whose centre is nearest a position and stays on the grid.
 // The sensor lattice repeats under shifts (24 a, 24 b) mm with a + b even, so every such window has the
 // single-tile sensor layout. Ported from MagLevPoseEstimation `util/sensor_window.py`. Works for any M x N grid.
-class SensorWindow {
+class SensorWindow : public Checked {
  public:
   struct Selection {
     Vec2 offset_mm;

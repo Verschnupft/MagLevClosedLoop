@@ -2,7 +2,6 @@
 
 #include <cmath>
 #include <numbers>
-#include <stdexcept>
 
 #include "maglevcontrol/estimation/cuboid_field.hpp"
 #include "maglevcontrol/rotation.hpp"
@@ -74,7 +73,7 @@ JetVec3 cuboid_field(JetVec3 q, const Vec3& dimensions, const Vec3& polarization
 
 CuboidHallFieldModel::CuboidHallFieldModel(const PlantModel& plant)
     : magnets_(plant.magnets), counts_per_tesla_(plant.counts_per_tesla) {
-  plant.validate();
+  if (!require(plant.validate())) return;
   for (const auto& sensor : plant.sensor_positions_m) {
     std::array<Vec3, 3> elements{};
     for (std::size_t c = 0; c < 3; ++c)

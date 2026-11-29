@@ -2,7 +2,7 @@
 
 import time
 
-from maglevclosedloop.config import ClosedLoopConfig
+from maglevclosedloop.config import ClosedLoopConfig, MotionProfileConfig  # noqa: F401
 from maglevclosedloop.factory import build_closed_loop
 
 CONFIG = ClosedLoopConfig(
@@ -14,9 +14,9 @@ CONFIG = ClosedLoopConfig(
     (0.05, (122.0, 120.0, 4.0, 0.0, 0.0, 0.0)),
   ),
   duration_s=0.1,
+  motion_profile=None,  # MotionProfileConfig(): the schedule poses become targets of a trapezoidal profile (v, a, d limits)
   estimator="gauss_newton",  # or "neural" (checkpoint in NeuralConfig), or "oracle": simulator ground truth
   coil_field_in_hall=False,  # True: Hall data also contain the stator coil field (needs a coil-field compensation)
-  motion_filter="kalman",  # or "lowpass": low-pass-filtered difference, or "difference": raw backward difference
 )
 
 AXES = ("x_mm", "y_mm", "z_mm", "roll_deg", "pitch_deg", "yaw_deg")

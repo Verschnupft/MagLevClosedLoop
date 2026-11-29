@@ -6,39 +6,42 @@ import torch
 from maglevsim import MagLevSim, ZeroController
 from maglevsim.physics import cuboid_field_exact, euler_to_rotation_matrix
 
-from maglevclosedloop.config import CascadedPidConfig, ClosedLoopConfig, ImcTuningConfig, KalmanConfig, LowPassConfig
+from maglevclosedloop.config import (
+  ClosedLoopConfig,
+  ImcTuningConfig,
+  KalmanConfig,
+  MotionProfileConfig,
+  PlausibilityConfig,
+)
 from maglevclosedloop.factory import REPOSITORY_ROOT, build_closed_loop
 from maglevclosedloop.native import (
   CascadedPidController,
+  ConfiguredLoop,
   ControlLoop,
   CudaGaussNewtonPoseEstimator,
-  FiniteDifferenceFilter,
   GaussNewtonPoseEstimator,
   HalbachDqActuation,
   LinearKalmanFilter,
-  LowPassDifferenceFilter,
   NeuralPoseEstimator,
+  NoCoilFieldCompensation,
   PiecewiseConstantReference,
+  TrapezoidalMotionProfile,
   cuda_available,
   imc_cascade_gains,
+  kalman_config_for_controller,
   process_psd_for_bandwidth,
 )
+from maglevclosedloop.parameters import network_bytes, parameter_text
 from maglevclosedloop.plant import plant_arrays
 
 HOVER = (120.0, 120.0, 4.0, 0.0, 0.0, 0.0)
 
 
-@pytest.mark.parametrize("make_filter", [
-  lambda dt: LinearKalmanFilter(KalmanConfig(), dt),
-  lambda dt: LinearKalmanFilter(KalmanConfig(motion_model="cv"), dt),
-  lambda dt: LowPassDifferenceFilter(LowPassConfig(), dt),
-  lambda dt: FiniteDifferenceFilter(dt),
-])
-def test_motion_filter_tracks_a_constant_velocity_ramp(make_filter):
+def test_kalman_filter_tracks_a_constant_velocity_ramp():
   dt = 250e-6
   velocity = torch.tensor([10.0, -5.0, 1.0, 0.5, -0.5, 20.0], dtype=torch.float64)
   start = torch.tensor(HOVER, dtype=torch.float64)
-  motion_filter = make_filter(dt)
+  motion_filter = LinearKalmanFilter(KalmanConfig(), dt)
   motion_filter.reset(start)
   steps = 2000  # 0.5 s; the tuned CA filter smooths strongly and settles slowly in z and tilt
   for k in range(1, steps + 1):
@@ -48,26 +51,20 @@ def test_motion_filter_tracks_a_constant_velocity_ramp(make_filter):
   assert torch.allclose(pose, start + velocity * steps * dt, atol=1e-4)
 
 
-@pytest.mark.parametrize("make_filter", [
-  lambda dt: LinearKalmanFilter(KalmanConfig(), dt),
-  lambda dt: LowPassDifferenceFilter(LowPassConfig(), dt),
-])
-def test_smoothing_filters_reduce_velocity_noise(make_filter):
+def test_kalman_filter_reduces_velocity_noise_against_the_difference():
   dt = 250e-6
   torch.manual_seed(0)
   start = torch.tensor(HOVER, dtype=torch.float64)
   noise_std = 1e-3
-  smoothing = make_filter(dt)
-  difference = FiniteDifferenceFilter(dt)
-  smoothing.reset(start)
-  difference.reset(start)
-  smoothed_velocity, difference_velocity = [], []
-  for _ in range(2000):
-    measurement = start + noise_std * torch.randn(6, dtype=torch.float64)
-    smoothing.predict()
-    smoothed_velocity.append(smoothing.update(measurement)[1])
-    difference_velocity.append(difference.update(measurement)[1])
-  assert torch.stack(smoothed_velocity[1000:]).std() < 0.5 * torch.stack(difference_velocity[1000:]).std()
+  kalman = LinearKalmanFilter(KalmanConfig(), dt)
+  kalman.reset(start)
+  measurements = start + noise_std * torch.randn(2000, 6, dtype=torch.float64)
+  smoothed_velocity = []
+  for measurement in measurements:
+    kalman.predict()
+    smoothed_velocity.append(kalman.update(measurement)[1])
+  difference_velocity = measurements.diff(dim=0) / dt
+  assert torch.stack(smoothed_velocity[1000:]).std() < 0.5 * difference_velocity[1000:].std()
 
 
 def test_actuation_lift_only_uses_d_current_under_the_arrays():
@@ -148,10 +145,9 @@ def test_estimators_match_the_simulator():
     assert error.abs().max() < tolerance, name
 
 
-@pytest.mark.parametrize("motion_model, expected_gain", [("cv", 1.5**0.5), ("ca", 2.5**0.5)])
-def test_kalman_filter_has_the_requested_bandwidth(motion_model, expected_gain):
+def test_kalman_filter_has_the_requested_bandwidth():
   dt, bandwidth = 250e-6, 200.0  # rad/s; bandwidth * dt << 1, where the rule holds
-  config = KalmanConfig(motion_model=motion_model, bandwidth_factor=None)
+  config = KalmanConfig(bandwidth_factor=None)
   config = dataclasses.replace(config, process_psd=process_psd_for_bandwidth(torch.full((6,), bandwidth), config, dt))
   kalman = LinearKalmanFilter(config, dt)
   kalman.reset(torch.zeros(6))
@@ -161,14 +157,14 @@ def test_kalman_filter_has_the_requested_bandwidth(motion_model, expected_gain):
     kalman.predict()
     outputs.append(kalman.update(torch.full((6,), math.sin(bandwidth * k * dt)))[0][0])
   gain = torch.stack(outputs[steps // 2:]).abs().max()
-  # Butterworth poles at the natural frequency plus the filter zeros: |H| = sqrt(3/2) (CV) or sqrt(5/2) (CA) there.
-  assert abs(gain - expected_gain) < 0.05
+  # Butterworth poles at the natural frequency plus the filter zeros: |H| = sqrt(5/2) there (CA model).
+  assert abs(gain - 2.5**0.5) < 0.05
 
 
 def test_imc_reproduces_the_whitebox_velocity_gains():
   lambdas = (4.761e-3, 4.761e-3, 4.761e-3, 0.8875e-3, 0.8875e-3, 0.1940e-3)  # back-calculated from MagLevWhiteBox kp
   gains = imc_cascade_gains(ImcTuningConfig(lambda_velocity_s=lambdas), ClosedLoopConfig().plant())
-  whitebox = CascadedPidConfig().velocity_kp
+  whitebox = (0.2598, 0.2598, 0.6049, 0.0380, 0.0380, 0.3458)  # MagLevWhiteBox velocity kp
   for axis in (0, 1, 3, 4, 5):  # MagLevWhiteBox tuned z separately as a PID
     assert abs(gains.velocity_kp[axis] - whitebox[axis]) < 0.01 * whitebox[axis]
 
@@ -185,18 +181,40 @@ def test_imc_integral_time_is_limited_to_a_multiple_of_lambda():
   assert simc.velocity_kp == imc.velocity_kp and simc.position_kp_per_s == imc.position_kp_per_s
 
 
-def test_controller_feeds_forward_the_reference_velocity():
-  config = ClosedLoopConfig()
-  gains = imc_cascade_gains(config.controller_tuning, config.plant())
-  pose = torch.tensor(HOVER, dtype=torch.float64)
-  reference_velocity = torch.tensor([50.0, -20.0, 1.0, 2.0, -3.0, 10.0], dtype=torch.float64)
-  # On the moving reference without error the controller adds nothing to the offset.
-  wrench = CascadedPidController(gains, dt_s=250e-6).compute(pose, reference_velocity, pose, reference_velocity)
-  assert torch.allclose(wrench, torch.tensor(gains.wrench_offset, dtype=torch.float64), atol=1e-12)
-  # At rest, the reference velocity alone drives the velocity loop.
-  wrench = CascadedPidController(gains, dt_s=250e-6).compute(pose, torch.zeros(6), pose, reference_velocity)
-  expected = torch.tensor(gains.velocity_kp, dtype=torch.float64) * reference_velocity
-  assert torch.allclose(wrench - torch.tensor(gains.wrench_offset, dtype=torch.float64), expected, atol=1e-12)
+def _sample_profile(profile, start_s, end_s, dt=1e-4):
+  """Setpoint poses and their velocity (central difference)."""
+  times = [start_s + k * dt for k in range(round((end_s - start_s) / dt) + 1)]
+  pose = torch.stack([profile.pose_mmdeg(t) for t in times])
+  return pose, (pose[2:] - pose[:-2]) / (2 * dt), dt
+
+
+def test_motion_profile_reaches_the_target_within_the_limits():
+  limits = MotionProfileConfig()
+  profile = TrapezoidalMotionProfile(limits, HOVER)
+  target = (135.0, 119.9, 4.5, 0.2, -0.3, 10.0)  # x cruises (needs more than v^2 / a = 10 mm), y is a triangle
+  profile.move_to(target, 0.1)
+  assert not profile.done(0.1)
+  pose, velocity, dt = _sample_profile(profile, 0.1, 0.7)  # yaw is the longest: 10 / 30 + 30 / 300 = 0.43 s
+  assert profile.done(0.7)
+  assert torch.equal(pose[-1], torch.tensor(target, dtype=torch.float64)) and torch.equal(velocity[-1], torch.zeros(6, dtype=torch.float64))
+  assert (velocity.abs() <= torch.tensor(limits.max_velocity_mmdeg_per_s, dtype=torch.float64) + 1e-6).all()
+  acceleration = velocity.diff(dim=0) / dt
+  assert (acceleration.abs() <= torch.tensor(limits.acceleration_mmdeg_per_s2, dtype=torch.float64) * 1.001).all()
+  assert abs(velocity[:, 0].abs().max() - limits.max_velocity_mmdeg_per_s[0]) < 1e-6  # x cruises at the limit
+
+
+def test_motion_profile_replans_a_running_move_continuously():
+  profile = TrapezoidalMotionProfile(MotionProfileConfig(), HOVER)
+  profile.move_to((125.0, 125.0, 4.0, 0.0, 0.0, 0.0), 0.0)
+  dt = 1e-5
+  before, at = profile.pose_mmdeg(0.05 - dt), profile.pose_mmdeg(0.05)
+  profile.move_to((118.0, 125.0, 4.0, 0.0, 0.0, 0.0), 0.05)  # x reverses while it accelerates
+  assert torch.allclose(profile.pose_mmdeg(0.05), at)
+  velocity_jump = (profile.pose_mmdeg(0.05 + dt) - at) / dt - (at - before) / dt
+  assert (velocity_jump.abs() <= 1000.0 * dt * 1.01).all()  # only the acceleration acts across the replanning
+  pose, velocity, dt = _sample_profile(profile, 0.05, 0.4)
+  assert (velocity.diff(dim=0).abs() / dt <= 1000.0 * 1.001).all()
+  assert profile.done(0.4) and abs(pose[-1, 0] - 118.0) < 1e-12
 
 
 def test_actuation_limits_coil_commands_with_lift_priority():
@@ -219,7 +237,7 @@ def test_anti_windup_stops_the_integral_while_saturated():
     controller = CascadedPidController(gains, dt_s=250e-6)
     achieved = None
     for _ in range(4000):
-      wrench = controller.compute(pose, torch.zeros(6), reference, torch.zeros(6), achieved)
+      wrench = controller.compute(pose, torch.zeros(6), reference, achieved)
       achieved = torch.tensor(gains.wrench_offset, dtype=torch.float64) if saturated else wrench
     # No D part and no x offset: the wrench is the P part plus the integral.
     integrals[saturated] = wrench[0].item() - gains.velocity_kp[0] * gains.position_kp_per_s[0] * 5.0
@@ -276,7 +294,6 @@ def test_reference_holds_each_setpoint_until_the_next():
   assert reference.pose_mmdeg(-1.0)[0] == 1.0
   assert reference.pose_mmdeg(0.049)[0] == 1.0
   assert reference.pose_mmdeg(0.05)[0] == 2.0
-  assert torch.equal(reference.velocity_mmdeg_per_s(0.05), torch.zeros(6, dtype=torch.float64))
 
 
 def test_closed_loop_hovers_with_the_oracle():
@@ -288,6 +305,83 @@ def test_closed_loop_hovers_with_the_oracle():
 def test_control_loop_needs_init():
   with pytest.raises(RuntimeError, match="init was not called"):
     ControlLoop().reset(HOVER)
+
+
+def test_a_failed_constructor_check_is_reported():
+  config = ClosedLoopConfig()
+  with pytest.raises(RuntimeError, match="max_iterations must be at least 1"):
+    GaussNewtonPoseEstimator(config.plant(), dataclasses.replace(config.gauss_newton, max_iterations=0))
+
+
+def gauss_newton_loop(config: ClosedLoopConfig, plausibility: PlausibilityConfig) -> ControlLoop:
+  plant = config.plant()
+  controller = imc_cascade_gains(config.controller_tuning, plant)
+  kalman = kalman_config_for_controller(config.gauss_newton.kalman, controller, plant)
+  loop = ControlLoop()
+  loop.init(
+    NoCoilFieldCompensation(), GaussNewtonPoseEstimator(plant, config.gauss_newton), LinearKalmanFilter(kalman, plant.dt),
+    CascadedPidController(controller, plant.dt), HalbachDqActuation(plant, config.actuation), HOVER, plausibility,
+  )
+  return loop
+
+
+def test_control_loop_runs_on_the_prediction_and_stops_after_rejected_estimates():
+  config = ClosedLoopConfig()
+  loop = gauss_newton_loop(config, PlausibilityConfig(max_rejected_cycles=3))
+  hall, currents = mover_field(config, HOVER), torch.zeros(1, 24, 3)
+  for _ in range(5):
+    command, cycle = loop.step(hall, currents, HOVER)
+  assert (cycle.status, cycle.rejection) == ("ok", "none")
+  broken = hall.clone()
+  broken[0, 7, 1] = float("nan")
+  for rejected in (1, 2):
+    command, cycle = loop.step(broken, currents, HOVER)
+    assert (cycle.status, cycle.rejection, cycle.rejected_cycles) == ("ok", "hall_data", rejected)
+    assert command.abs().max() > 0  # still lifts, on the filter prediction
+  for measured in (broken, hall):  # stopped until reset, also with good data
+    command, cycle = loop.step(measured, currents, HOVER)
+    assert cycle.status == "estimator_lost"
+    assert torch.all(command == 0)
+  loop.reset(HOVER)
+  command, cycle = loop.step(hall, currents, HOVER)
+  assert (cycle.status, cycle.rejection) == ("ok", "none")
+
+
+def test_control_loop_rejects_an_estimate_far_from_the_prediction():
+  config = ClosedLoopConfig()
+  loop = gauss_newton_loop(config, PlausibilityConfig())
+  _, cycle = loop.step(mover_field(config, (126.0, 120.0, 4.0, 0.0, 0.0, 0.0)), torch.zeros(1, 24, 3), HOVER)
+  assert (cycle.status, cycle.rejection, cycle.rejected_cycles) == ("ok", "innovation", 1)
+
+
+@pytest.mark.parametrize("estimator", ["gauss_newton", "neural"])
+def test_configured_loop_matches_the_python_wiring(estimator):
+  config = ClosedLoopConfig(estimator=estimator)
+  stages = build_closed_loop(config)
+  wired = ControlLoop()
+  wired.init(stages.compensation, stages.estimator, stages.motion_filter, stages.controller, stages.actuation,
+             config.initial_pose_mmdeg, config.plausibility)
+  network = network_bytes(REPOSITORY_ROOT / config.neural.checkpoint_path) if estimator == "neural" else None
+  configured = ConfiguredLoop(parameter_text(config), network, NoCoilFieldCompensation())
+  currents, reference = torch.zeros(1, 24, 3), (121.0, 120.0, 4.0, 0.0, 0.0, 0.0)
+  for k in range(20):
+    pose = torch.tensor(HOVER, dtype=torch.float64) + 0.05 * math.sin(0.3 * k) * torch.tensor([1.0, -0.5, 0.2, 0.3, 0.2, 1.0])
+    hall = mover_field(config, pose.tolist())
+    (command_a, cycle_a), (command_b, cycle_b) = wired.step(hall, currents, reference), configured.step(hall, currents, reference)
+    assert torch.equal(command_a, command_b)
+    assert all(torch.equal(a, b) for a, b in zip(cycle_a[:5], cycle_b[:5], strict=True))
+    assert cycle_a[5:] == cycle_b[5:] == ("ok", "none", 0)
+
+
+def test_parameter_file_errors_name_the_key():
+  text = parameter_text(ClosedLoopConfig())
+  for broken, message in (
+    (text + "kalman.typo = 1\n", "unknown key: kalman.typo"),
+    (text.replace("plausibility.max_tilt_deg =", "#"), "missing key: plausibility.max_tilt_deg"),
+    (text.replace("plant.dt_s = ", "plant.dt_s = x"), "not a finite number in key plant.dt_s"),
+  ):
+    with pytest.raises(RuntimeError, match=message):
+      ConfiguredLoop(broken, None, NoCoilFieldCompensation())
 
 
 needs_cuda = pytest.mark.skipif(not cuda_available(), reason="CPU build (set TENSORRT_ROOT for the CUDA build)")

@@ -12,7 +12,6 @@ class PiecewiseConstantReference final : public Reference {
  public:
   explicit PiecewiseConstantReference(std::vector<std::pair<double, Pose>> schedule);
   Pose pose_mmdeg(double time_s) const override;
-  Axes velocity_mmdeg_per_s(double) const override { return {}; }
 
  private:
   std::vector<double> times_s_;

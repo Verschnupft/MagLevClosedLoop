@@ -19,7 +19,7 @@ namespace maglevcontrol {
 class HalbachDqActuation final : public Actuation {
  public:
   HalbachDqActuation(const PlantModel& plant, const HalbachActuationConfig& config);
-  Wrench compute(const Wrench& wrench, const Pose& pose_mmdeg, std::span<double> command) override;
+  Status compute(const Wrench& wrench, const Pose& pose_mmdeg, std::span<double> command, Wrench& achieved) override;
 
  private:
   static constexpr std::size_t kArrays = 4;

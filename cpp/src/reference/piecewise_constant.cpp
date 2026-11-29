@@ -1,12 +1,15 @@
 #include "maglevcontrol/reference/piecewise_constant.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 
 namespace maglevcontrol {
 
 PiecewiseConstantReference::PiecewiseConstantReference(std::vector<std::pair<double, Pose>> schedule) {
-  if (schedule.empty()) throw std::invalid_argument("reference schedule is empty");
+  if (!require(!schedule.empty(), "reference schedule is empty")) {
+    times_s_.push_back(0.0);  // keeps pose_mmdeg defined
+    poses_.push_back({});
+    return;
+  }
   std::stable_sort(schedule.begin(), schedule.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
   for (const auto& [time_s, pose] : schedule) {
     times_s_.push_back(time_s);

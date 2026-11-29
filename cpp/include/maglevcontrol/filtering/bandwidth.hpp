@@ -7,7 +7,7 @@
 // The filter sits inside the control loop, so its phase lag must stay small at the loop bandwidth.
 // Rule: filter bandwidth = factor x velocity-loop bandwidth, per axis.
 // Velocity-loop bandwidth (P part, rigid body): omega_c = kp / m (translation) or kp / I (rotation).
-// The steady-state Kalman filter with white noise of order n (2 for CV, 3 for CA) and measurement variance r has
+// The steady-state Kalman filter with white noise of order n (3 for the CA model) and measurement variance r has
 // Butterworth poles at omega_f = (q / (r dt))^(1 / (2n)), so q = r dt omega_f^(2n).
 namespace maglevcontrol {
 

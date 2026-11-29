@@ -7,10 +7,7 @@
 // Stage parameters. The values live in the Python `ClosedLoopConfig`; these structs only carry them.
 namespace maglevcontrol {
 
-enum class MotionModel { kConstantVelocity, kConstantAcceleration };
-
 struct KalmanConfig {
-  MotionModel motion_model = MotionModel::kConstantAcceleration;
   // SI per axis (m or rad).
   Axes process_psd{};
   Axes measurement_std{};
@@ -26,24 +23,37 @@ struct GaussNewtonConfig {
   bool fast_field = false;
 };
 
-struct LowPassConfig {
-  double cutoff_hz = 0.0;
-};
-
 // Units follow the pose: mm, deg, s.
 struct CascadedPidConfig {
   Axes position_kp_per_s{};
   Axes velocity_kp{};
   Axes velocity_ki{};
-  Axes velocity_kd{};
-  double derivative_filter_n = 0.0;
   Axes wrench_offset{};
+};
+
+// Units follow the pose: mm/s and mm/s^2, deg/s and deg/s^2.
+struct MotionLimits {
+  Axes max_velocity{};
+  Axes acceleration{};
+  Axes deceleration{};
 };
 
 struct ImcTuningConfig {
   Axes lambda_velocity_s{};
   double position_to_velocity_ratio = 0.0;
   double integral_time_to_lambda_ratio = 0.0;  // infinity: pure IMC (integral time m / c)
+};
+
+// Checks of ControlLoop on every estimate; units follow the pose (mm, deg). A failed check rejects the estimate: the
+// loop runs on the filter prediction and, after `max_rejected_cycles` rejections in a row, stops with a zero command.
+struct PlausibilityConfig {
+  double max_hall_counts = 0.0;  // |value| above: saturated or broken Hall data
+  Vec2 x_range_mm{};             // [min, max] of the estimated pose
+  Vec2 y_range_mm{};
+  Vec2 z_range_mm{};
+  double max_tilt_deg = 0.0;  // |roll|, |pitch|
+  Axes max_innovation{};      // |estimate - filter prediction| per axis
+  int max_rejected_cycles = 0;
 };
 
 struct HalbachActuationConfig {
