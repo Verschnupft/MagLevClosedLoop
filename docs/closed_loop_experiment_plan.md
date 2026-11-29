@@ -165,7 +165,10 @@ Order: R -> T -> D3 -> D1, D2. Ask the user before multi-hour runs; commit the e
 - Decided (user, 2026-11-29): R per estimator from the chapter-8 fit. Done: `experiments/thesis_r.py` ->
   `results/thesis_r/measurement_std.json`; use `common.with_thesis_kalman(config, method)` (B u, rule factor 5 / z 2,
   Q from the rule with this R and the current controller). Oracle uses `gauss_newton`.
-- The controller default changed after E9 (`results/controller_tuning`, `robust`). T and D use the new default.
+- The controller default changed after E9 (`results/controller_tuning`, `robust`) and is still being changed.
+  **All results up to 2026-11-29 are outdated** (old controller; see `MagLevClosedLoopExperiments/PROTOCOL.md`,
+  "Controller baseline"). Do not quote them as thesis numbers or use them as a baseline. Run T and D only after the
+  user has frozen the controller, into new result folders; check with `python -m experiments.stale`.
 
 ### T - Tracking with all estimators (rerun of `experiments/tracking.py`)
 
