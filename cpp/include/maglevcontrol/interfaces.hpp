@@ -14,6 +14,7 @@ class Reference {
  public:
   virtual ~Reference() = default;
   virtual Pose pose_mmdeg(double time_s) const = 0;
+  virtual Axes velocity_mmdeg_per_s(double time_s) const = 0;
 };
 
 class CoilFieldCompensation {
@@ -41,8 +42,9 @@ class MotionFilter {
  public:
   virtual ~MotionFilter() = default;
   virtual void reset(const Pose& initial_pose_mmdeg) = 0;
-  // Predicted pose for the current cycle, before the estimate.
-  virtual Pose predict() = 0;
+  // Predicted pose for the current cycle, before the estimate. `input`: the wrench that acted on the mover since the
+  // last cycle (empty when unknown). Filters without an input model ignore it.
+  virtual Pose predict(const std::optional<Wrench>& input) = 0;
   virtual MotionEstimate update(const Pose& pose_mmdeg) = 0;
 };
 
@@ -50,9 +52,10 @@ class Controller {
  public:
   virtual ~Controller() = default;
   virtual void reset() = 0;
+  // `reference_velocity`: time derivative of the reference (mm/s, deg/s), for feed-forward.
   // `achieved_wrench`: what the actuation realized of the previous wrench (empty in the first cycle), for anti-windup.
   virtual Wrench compute(const Pose& pose_mmdeg, const Axes& velocity, const Pose& reference_mmdeg,
-                         const std::optional<Wrench>& achieved_wrench) = 0;
+                         const Axes& reference_velocity, const std::optional<Wrench>& achieved_wrench) = 0;
 };
 
 class Actuation {

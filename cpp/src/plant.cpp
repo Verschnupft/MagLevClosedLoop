@@ -77,14 +77,17 @@ SensorWindow::SensorWindow(const PlantModel& plant)
 
 SensorWindow::Selection SensorWindow::select(double x_mm, double y_mm) const {
   const double upper[2] = {static_cast<double>(shifts_x_), static_cast<double>(shifts_y_)};
-  const double target[2] = {std::min(std::max((x_mm - kWindowCenterMm) / kLatticePitchMm, 0.0), upper[0]),
-                            std::min(std::max((y_mm - kWindowCenterMm) / kLatticePitchMm, 0.0), upper[1])};
+  const double target[2] = {(x_mm - kWindowCenterMm) / kLatticePitchMm, (y_mm - kWindowCenterMm) / kLatticePitchMm};
+  const double base[2] = {std::floor(std::min(std::max(target[0], 0.0), upper[0])),
+                          std::floor(std::min(std::max(target[1], 0.0), upper[1]))};
   constexpr int kCorners[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
   double best_distance = std::numeric_limits<double>::infinity();
   int best[2] = {0, 0};
+  // Distance to the unclipped target: at the grid edge, a tie would otherwise allow a window
+  // shifted inward, which puts the local position outside the training range.
   for (const auto& corner : kCorners) {
-    const int a = static_cast<int>(std::min(std::floor(target[0]) + corner[0], upper[0]));
-    const int b = static_cast<int>(std::min(std::floor(target[1]) + corner[1], upper[1]));
+    const int a = static_cast<int>(std::min(base[0] + corner[0], upper[0]));
+    const int b = static_cast<int>(std::min(base[1] + corner[1], upper[1]));
     if ((a + b) % 2 == 1) continue;
     const double distance = std::hypot(a - target[0], b - target[1]);
     if (distance < best_distance) {

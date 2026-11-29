@@ -37,6 +37,7 @@ class PlantArrays:
   linear_damping_N_s_per_m: tuple[float, float, float]
   angular_damping_N_m_s_per_rad: tuple[float, float, float]
   gravity_m_s2: tuple[float, float, float]
+  com_offset_local_m: tuple[float, float, float]  # centre of mass relative to the pose reference point, mover frame
   dt_s: float
 
 
@@ -65,5 +66,6 @@ def plant_arrays(plant: SimConfig) -> PlantArrays:
     linear_damping_N_s_per_m=plant.linear_damping,
     angular_damping_N_m_s_per_rad=plant.angular_damping,
     gravity_m_s2=plant.gravity_m_s2,
+    com_offset_local_m=plant.com_offset_local_m,
     dt_s=plant.dt,
   )

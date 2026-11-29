@@ -22,6 +22,9 @@ class KalmanConfig:
   """
 
   motion_model: str = "ca"  # "cv" (constant velocity) or "ca" (constant acceleration)
+  # True: the prediction adds the acceleration of the achieved wrench (B u, plant model); the acceleration state and Q
+  # then model only the unknown part. False: no input model.
+  control_input: bool = False
   # Q from the controller (cpp/src/filtering/bandwidth.cpp): filter bandwidth = factor x velocity-loop bandwidth.
   # None uses process_psd below, which is tuned for open-loop estimation and lags too much in the closed loop.
   bandwidth_factor: float | None = 5.0
@@ -38,12 +41,17 @@ class KalmanConfig:
 class GaussNewtonConfig:
   max_iterations: int = 1  # 1: one first-order step per cycle, as cpp_parallel_taylor_1 in MagLevPoseEstimation
   step_tolerance: float = 1e-10  # norm of the pose update in m and rad; ends the iteration early
+  device: str = "cpu"  # "cpu" or "cuda" (GPU, needs the CUDA build: environment variable TENSORRT_ROOT)
+  # CUDA only, an approximation: the field at each sensor package centre, shifted linearly to the Hall elements.
+  fast_field: bool = False
   kalman: KalmanConfig = field(default_factory=KalmanConfig)
 
 
 @dataclass(frozen=True)
 class NeuralConfig:
-  checkpoint_path: str = "checkpoints/logmlp_seed42.pt"  # relative to the repository root, or absolute
+  # Relative to the repository root, or absolute. Also in checkpoints/: loggnn, logtransformer_s, logcnn (TensorRT only).
+  checkpoint_path: str = "checkpoints/logmlp_seed42.pt"
+  runtime: str = "cpu"  # "cpu" (C++ MLP) or "tensorrt" (GPU, all network kinds; needs the CUDA build)
   # Tuned for kf_ca_const_singleframe_log_mlp_700k, same tuning run as the KalmanConfig defaults.
   kalman: KalmanConfig = field(default_factory=lambda: KalmanConfig(
     process_psd=(0.0031622776601683794,) * 2 + (3.1622776601683795e-05,) + (0.009632848614896418,) * 2 + (2.4674011002723395,),
@@ -78,11 +86,14 @@ class ImcTuningConfig:
   """IMC design of the cascade (cpp/src/control/imc.cpp): closed velocity loop 1 / (lambda s + 1) per axis.
 
   The position loop is `position_to_velocity_ratio` times slower (MagLevWhiteBox: 25 ms / 5 ms).
+  The controller also feeds the reference velocity forward (`Reference.velocity_mmdeg_per_s`).
   """
 
-  # From scripts/tune_controller.py at commit 579d43c (neural estimator, Kalman filter, 4 counts Hall noise, default scenario).
-  lambda_velocity_s: Axes = (5e-3, 5e-3, 2e-3, 5e-3, 5e-3, 5e-3)
-  position_to_velocity_ratio: float = 5.0
+  # MagLevClosedLoopExperiments `controller_tuning` (candidate "robust"): margins for extra delay and current dynamics.
+  lambda_velocity_s: Axes = (5e-3, 5e-3, 3e-3, 5e-3, 5e-3, 5e-3)
+  position_to_velocity_ratio: float = 4.0
+  # Integral time Ti = min(m / c, ratio * lambda) (SIMC); math.inf: pure IMC, Ti = m / c.
+  integral_time_to_lambda_ratio: float = 6.0
 
 
 @dataclass(frozen=True)

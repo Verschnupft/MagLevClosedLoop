@@ -20,6 +20,10 @@
 #include "maglevcontrol/filtering/difference.hpp"
 #include "maglevcontrol/filtering/kalman.hpp"
 #include "maglevcontrol/reference/piecewise_constant.hpp"
+#ifdef MAGLEVCONTROL_HAS_CUDA
+#include "maglevcontrol/estimation/cuda_gauss_newton.hpp"
+#include "maglevcontrol/estimation/tensorrt_network.hpp"
+#endif
 
 namespace mc = maglevcontrol;
 
@@ -137,6 +141,60 @@ mc::Activation to_activation(int activation) {
   }
 }
 
+mlc_estimator* make_neural_estimator(const mlc_plant* plant, std::unique_ptr<mc::PoseNetwork> network,
+                                     const float* input_mean, const float* input_std, const float* output_mean,
+                                     const float* output_std, int decoder, int uz_from_tilt) {
+  const std::size_t inputs = network->input_dim(), outputs = network->output_dim();
+  mc::Normalization normalization{{&require(input_mean), input_mean + inputs},
+                                  {&require(input_std), input_std + inputs},
+                                  {&require(output_mean), output_mean + outputs},
+                                  {&require(output_std), output_std + outputs}};
+  std::unique_ptr<mc::PoseDecoder> pose_decoder;
+  if (decoder == MLC_DIRECT_DECODER)
+    pose_decoder = std::make_unique<mc::DirectPoseDecoder>();
+  else if (decoder == MLC_UNIT_VECTOR_DECODER)
+    pose_decoder = std::make_unique<mc::UnitVectorPoseDecoder>(uz_from_tilt != 0);
+  else
+    throw std::invalid_argument("unknown decoder");
+  return new mlc_estimator{std::make_shared<mc::NeuralPoseEstimator>(require(plant).model, std::move(network),
+                                                                     std::move(normalization), std::move(pose_decoder))};
+}
+
+#ifdef MAGLEVCONTROL_HAS_CUDA
+mc::NetworkDescription to_network(const mlc_network_description& c) {
+  mc::NetworkDescription description{};
+  switch (c.kind) {
+    case MLC_NETWORK_MLP: description.kind = mc::NetworkKind::kMlp; break;
+    case MLC_NETWORK_GNN: description.kind = mc::NetworkKind::kGnn; break;
+    case MLC_NETWORK_SET_TRANSFORMER: description.kind = mc::NetworkKind::kSetTransformer; break;
+    case MLC_NETWORK_CNN: description.kind = mc::NetworkKind::kCnn; break;
+    default: throw std::invalid_argument("unknown network kind");
+  }
+  if (c.cnn_layout != MLC_CNN_STAGGERED_10X5 && c.cnn_layout != MLC_CNN_CHECKERBOARD_ZERO_10X10)
+    throw std::invalid_argument("unknown CNN input layout");
+  description.activation = to_activation(c.activation);
+  description.num_heads = c.num_heads;
+  description.layer_norm = c.layer_norm != 0;
+  description.residual = c.residual != 0;
+  description.cnn_layout =
+      c.cnn_layout == MLC_CNN_STAGGERED_10X5 ? mc::CnnInputLayout::kStaggered10x5 : mc::CnnInputLayout::kCheckerboardZero10x10;
+  for (int i = 0; i < c.weight_count; ++i) {
+    const auto& w = require(c.weights + i);
+    if (w.rank < 1 || w.rank > 4) throw std::invalid_argument("network weight rank must be 1 to 4");
+    mc::NetworkWeight weight;
+    std::size_t count = 1;
+    for (int k = 0; k < w.rank; ++k) {
+      if (w.shape[k] < 1) throw std::invalid_argument("network weight has an empty axis");
+      weight.shape.push_back(w.shape[k]);
+      count *= static_cast<std::size_t>(w.shape[k]);
+    }
+    weight.values.assign(&require(w.values), w.values + count);
+    description.weights.emplace(&require(w.name), std::move(weight));
+  }
+  return description;
+}
+#endif
+
 std::size_t tiles(int tile_count) {
   if (tile_count < 1) throw std::invalid_argument("tile_count must be positive");
   return static_cast<std::size_t>(tile_count);
@@ -173,6 +231,7 @@ mlc_plant* mlc_plant_create(const mlc_plant_config* config) {
     model.linear_damping_N_s_per_m = to_array<3>(c.linear_damping_N_s_per_m);
     model.angular_damping_N_m_s_per_rad = to_array<3>(c.angular_damping_N_m_s_per_rad);
     model.gravity_m_s2 = to_array<3>(c.gravity_m_s2);
+    model.com_offset_local_m = to_array<3>(c.com_offset_local_m);
     model.dt_s = c.dt_s;
     model.validate();
     return new mlc_plant{std::move(model)};
@@ -189,6 +248,9 @@ mlc_reference* mlc_piecewise_constant_reference_create(int count, const double* 
 }
 int mlc_reference_pose(const mlc_reference* reference, double time_s, double* pose_out) {
   return guarded([&] { copy_out(require(reference).stage->pose_mmdeg(time_s), pose_out); });
+}
+int mlc_reference_velocity(const mlc_reference* reference, double time_s, double* velocity_out) {
+  return guarded([&] { copy_out(require(reference).stage->velocity_mmdeg_per_s(time_s), velocity_out); });
 }
 void mlc_reference_destroy(mlc_reference* reference) { delete reference; }
 
@@ -207,7 +269,7 @@ void mlc_compensation_destroy(mlc_compensation* compensation) { delete compensat
 
 mlc_estimator* mlc_gauss_newton_estimator_create(const mlc_plant* plant, int max_iterations, double step_tolerance) {
   return guarded_create<mlc_estimator>([&] {
-    const mc::GaussNewtonConfig config{max_iterations, step_tolerance};
+    const mc::GaussNewtonConfig config{max_iterations, step_tolerance, false};
     const mc::PlantModel& model = require(plant).model;
     return new mlc_estimator{std::make_shared<mc::GaussNewtonPoseEstimator>(
         model, config, std::make_unique<mc::CuboidHallFieldModel>(model))};
@@ -227,21 +289,45 @@ mlc_estimator* mlc_neural_estimator_create(const mlc_plant* plant, int layer_cou
       const float* bias = &require(l.bias);
       dense.push_back({in, out, {weights, weights + in * out}, {bias, bias + out}, to_activation(l.activation)});
     }
-    auto network = std::make_unique<mc::MlpNetwork>(std::move(dense));
-    const std::size_t inputs = network->input_dim(), outputs = network->output_dim();
-    mc::Normalization normalization{{&require(input_mean), input_mean + inputs},
-                                    {&require(input_std), input_std + inputs},
-                                    {&require(output_mean), output_mean + outputs},
-                                    {&require(output_std), output_std + outputs}};
-    std::unique_ptr<mc::PoseDecoder> pose_decoder;
-    if (decoder == MLC_DIRECT_DECODER)
-      pose_decoder = std::make_unique<mc::DirectPoseDecoder>();
-    else if (decoder == MLC_UNIT_VECTOR_DECODER)
-      pose_decoder = std::make_unique<mc::UnitVectorPoseDecoder>(uz_from_tilt != 0);
-    else
-      throw std::invalid_argument("unknown decoder");
-    return new mlc_estimator{std::make_shared<mc::NeuralPoseEstimator>(require(plant).model, std::move(network),
-                                                                       std::move(normalization), std::move(pose_decoder))};
+    return make_neural_estimator(plant, std::make_unique<mc::MlpNetwork>(std::move(dense)), input_mean, input_std,
+                                 output_mean, output_std, decoder, uz_from_tilt);
+  });
+}
+
+int mlc_cuda_available(void) {
+#ifdef MAGLEVCONTROL_HAS_CUDA
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+mlc_estimator* mlc_cuda_gauss_newton_estimator_create(const mlc_plant* plant, int max_iterations, double step_tolerance,
+                                                      int fast_field) {
+  return guarded_create<mlc_estimator>([&]() -> mlc_estimator* {
+#ifdef MAGLEVCONTROL_HAS_CUDA
+    const mc::GaussNewtonConfig config{max_iterations, step_tolerance, fast_field != 0};
+    return new mlc_estimator{std::make_shared<mc::CudaGaussNewtonPoseEstimator>(require(plant).model, config)};
+#else
+    (void)plant, (void)max_iterations, (void)step_tolerance, (void)fast_field;
+    throw std::runtime_error("maglevcontrol was built without CUDA (MAGLEVCONTROL_CUDA=OFF)");
+#endif
+  });
+}
+
+mlc_estimator* mlc_tensorrt_neural_estimator_create(const mlc_plant* plant, const mlc_network_description* network,
+                                                    const float* input_mean, const float* input_std,
+                                                    const float* output_mean, const float* output_std, int decoder,
+                                                    int uz_from_tilt) {
+  return guarded_create<mlc_estimator>([&]() -> mlc_estimator* {
+#ifdef MAGLEVCONTROL_HAS_CUDA
+    return make_neural_estimator(plant, std::make_unique<mc::TensorRtNetwork>(to_network(require(network))),
+                                 input_mean, input_std, output_mean, output_std, decoder, uz_from_tilt);
+#else
+    (void)plant, (void)network, (void)input_mean, (void)input_std, (void)output_mean, (void)output_std, (void)decoder,
+        (void)uz_from_tilt;
+    throw std::runtime_error("maglevcontrol was built without CUDA (MAGLEVCONTROL_CUDA=OFF)");
+#endif
   });
 }
 mlc_estimator* mlc_oracle_estimator_create(void) {
@@ -263,9 +349,11 @@ int mlc_estimator_estimate(mlc_estimator* estimator, int tile_count, const doubl
 }
 void mlc_estimator_destroy(mlc_estimator* estimator) { delete estimator; }
 
-mlc_motion_filter* mlc_kalman_filter_create(const mlc_kalman_config* config, double dt_s) {
-  return guarded_create<mlc_motion_filter>(
-      [&] { return new mlc_motion_filter{std::make_shared<mc::LinearKalmanFilter>(to_kalman(require(config)), dt_s)}; });
+mlc_motion_filter* mlc_kalman_filter_create(const mlc_kalman_config* config, double dt_s, const mlc_plant* plant) {
+  return guarded_create<mlc_motion_filter>([&] {
+    const mc::PlantModel* model = plant == nullptr ? nullptr : &plant->model;  // the filter copies what it needs
+    return new mlc_motion_filter{std::make_shared<mc::LinearKalmanFilter>(to_kalman(require(config)), dt_s, model)};
+  });
 }
 mlc_motion_filter* mlc_low_pass_difference_filter_create(double cutoff_hz, double dt_s) {
   return guarded_create<mlc_motion_filter>([&] {
@@ -279,8 +367,12 @@ mlc_motion_filter* mlc_finite_difference_filter_create(double dt_s) {
 int mlc_motion_filter_reset(mlc_motion_filter* filter, const double* initial_pose) {
   return guarded([&] { require(filter).stage->reset(to_array<6>(initial_pose)); });
 }
-int mlc_motion_filter_predict(mlc_motion_filter* filter, double* pose_out) {
-  return guarded([&] { copy_out(require(filter).stage->predict(), pose_out); });
+int mlc_motion_filter_predict(mlc_motion_filter* filter, const double* input_wrench, double* pose_out) {
+  return guarded([&] {
+    const std::optional<mc::Wrench> input =
+        input_wrench == nullptr ? std::nullopt : std::optional<mc::Wrench>(to_array<6>(input_wrench));
+    copy_out(require(filter).stage->predict(input), pose_out);
+  });
 }
 int mlc_motion_filter_update(mlc_motion_filter* filter, const double* pose, double* pose_out, double* velocity_out) {
   return guarded([&] {
@@ -299,11 +391,13 @@ int mlc_controller_reset(mlc_controller* controller) {
   return guarded([&] { require(controller).stage->reset(); });
 }
 int mlc_controller_compute(mlc_controller* controller, const double* pose, const double* velocity,
-                           const double* reference, const double* achieved_wrench, double* wrench_out) {
+                           const double* reference, const double* reference_velocity, const double* achieved_wrench,
+                           double* wrench_out) {
   return guarded([&] {
     std::optional<mc::Wrench> achieved;
     if (achieved_wrench != nullptr) achieved = to_array<6>(achieved_wrench);
-    copy_out(require(controller).stage->compute(to_array<6>(pose), to_array<6>(velocity), to_array<6>(reference), achieved),
+    copy_out(require(controller).stage->compute(to_array<6>(pose), to_array<6>(velocity), to_array<6>(reference),
+                                                to_array<6>(reference_velocity), achieved),
              wrench_out);
   });
 }
@@ -337,7 +431,8 @@ void mlc_actuation_destroy(mlc_actuation* actuation) { delete actuation; }
 int mlc_imc_cascade_gains(const mlc_imc_tuning_config* tuning, const mlc_plant* plant, mlc_cascaded_pid_config* gains_out) {
   return guarded([&] {
     const auto& t = require(tuning);
-    const mc::ImcTuningConfig config{to_array<6>(t.lambda_velocity_s), t.position_to_velocity_ratio};
+    const mc::ImcTuningConfig config{to_array<6>(t.lambda_velocity_s), t.position_to_velocity_ratio,
+                                     t.integral_time_to_lambda_ratio};
     const mc::CascadedPidConfig gains = mc::imc_cascade_gains(config, require(plant).model);
     auto& out = require(gains_out);
     copy_out(gains.position_kp_per_s, out.position_kp_per_s);
@@ -378,14 +473,15 @@ int mlc_control_loop_reset(mlc_control_loop* loop, const double* initial_pose) {
   return guarded([&] { require(loop).loop.reset(to_array<6>(initial_pose)); });
 }
 int mlc_control_loop_step(mlc_control_loop* loop, int tile_count, const double* hall_counts,
-                          const double* coil_currents_abc, const double* reference, double* command_out,
-                          double* cycle_out) {
+                          const double* coil_currents_abc, const double* reference, const double* reference_velocity,
+                          double* command_out, double* cycle_out) {
   return guarded([&] {
     const std::size_t n = tiles(tile_count);
     const std::span<const double> hall(&require(hall_counts), n * mc::kHallValuesPerTile);
     const std::span<const double> currents(&require(coil_currents_abc), n * mc::kCoilValuesPerTile);
     const std::span<double> command(&require(command_out), n * mc::kCoilValuesPerTile);
-    const mc::CycleResult result = require(loop).loop.step(hall, currents, to_array<6>(reference), command);
+    const mc::CycleResult result =
+        require(loop).loop.step(hall, currents, to_array<6>(reference), to_array<6>(reference_velocity), command);
     double* out = &require(cycle_out);
     for (const auto* values : {&result.estimated_pose, &result.filtered_pose, &result.velocity, &result.wrench,
                                &result.achieved_wrench})

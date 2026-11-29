@@ -6,6 +6,7 @@ from .loop import ClosedLoop
 from .native import (
   REPOSITORY_ROOT,
   CascadedPidController,
+  CudaGaussNewtonPoseEstimator,
   FiniteDifferenceFilter,
   GaussNewtonPoseEstimator,
   HalbachDqActuation,
@@ -30,9 +31,14 @@ def build_closed_loop(config: ClosedLoopConfig) -> ClosedLoop:
   controller = config.controller if config.controller_tuning is None else imc_cascade_gains(config.controller_tuning, plant)
 
   if config.estimator == "gauss_newton":
-    estimator = GaussNewtonPoseEstimator(plant, config.gauss_newton)
+    devices = {"cpu": GaussNewtonPoseEstimator, "cuda": CudaGaussNewtonPoseEstimator}
+    if config.gauss_newton.device not in devices:
+      raise ValueError(f"Unknown Gauss-Newton device {config.gauss_newton.device!r}")
+    estimator = devices[config.gauss_newton.device](plant, config.gauss_newton)
   elif config.estimator == "neural":
-    estimator = NeuralPoseEstimator.from_checkpoint(plant, REPOSITORY_ROOT / config.neural.checkpoint_path)
+    estimator = NeuralPoseEstimator.from_checkpoint(
+      plant, REPOSITORY_ROOT / config.neural.checkpoint_path, runtime=config.neural.runtime,
+    )
   elif config.estimator == "oracle":
     estimator = OracleEstimator()
   else:
@@ -42,7 +48,7 @@ def build_closed_loop(config: ClosedLoopConfig) -> ClosedLoop:
     # R belongs to the estimator (the oracle uses the Gauss-Newton values); Q may follow the controller.
     kalman = config.neural.kalman if config.estimator == "neural" else config.gauss_newton.kalman
     kalman = kalman_config_for_controller(kalman, controller, plant)
-    motion_filter = LinearKalmanFilter(kalman, dt_s=plant.dt)
+    motion_filter = LinearKalmanFilter(kalman, dt_s=plant.dt, plant=plant if kalman.control_input else None)
   elif config.motion_filter == "lowpass":
     motion_filter = LowPassDifferenceFilter(config.lowpass, dt_s=plant.dt)
   elif config.motion_filter == "difference":

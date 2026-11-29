@@ -2,10 +2,13 @@
 
 The stage logic lives only in C++. These classes hold one C++ stage each and convert between torch
 tensors and the C arrays. On first use the library is built with the CMake and Ninja of this environment.
+With the environment variable TENSORRT_ROOT set, the build includes the CUDA and TensorRT stages (needs the CUDA
+toolkit and, on Windows, MSVC); otherwise it is the CPU build.
 """
 
 import ctypes
 import dataclasses
+import os
 import shutil
 import subprocess
 import sys
@@ -29,7 +32,8 @@ from .plant import plant_arrays
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CPP_DIR = REPOSITORY_ROOT / "cpp"
-BUILD_DIR = CPP_DIR / "build"
+TENSORRT_ROOT = os.environ.get("TENSORRT_ROOT")
+BUILD_DIR = CPP_DIR / "build" / ("cuda" if TENSORRT_ROOT else "cpu")
 LIBRARY_PATH = BUILD_DIR / ("maglevcontrol.dll" if sys.platform == "win32" else "maglevcontrol.so")
 
 _double_p = ctypes.POINTER(ctypes.c_double)
@@ -46,7 +50,7 @@ class _PlantConfig(ctypes.Structure):
     ("magnet_polarizations_t", _double_p), ("counts_per_tesla", ctypes.c_double), ("coil_limit_incr", ctypes.c_double),
     ("mover_mass_kg", ctypes.c_double), ("inertia_kg_m2", ctypes.c_double * 3),
     ("linear_damping_N_s_per_m", ctypes.c_double * 3), ("angular_damping_N_m_s_per_rad", ctypes.c_double * 3),
-    ("gravity_m_s2", ctypes.c_double * 3), ("dt_s", ctypes.c_double),
+    ("gravity_m_s2", ctypes.c_double * 3), ("com_offset_local_m", ctypes.c_double * 3), ("dt_s", ctypes.c_double),
   ]
 
 
@@ -65,7 +69,10 @@ class _CascadedPidConfig(ctypes.Structure):
 
 
 class _ImcTuningConfig(ctypes.Structure):
-  _fields_ = [("lambda_velocity_s", _Axes), ("position_to_velocity_ratio", ctypes.c_double)]
+  _fields_ = [
+    ("lambda_velocity_s", _Axes), ("position_to_velocity_ratio", ctypes.c_double),
+    ("integral_time_to_lambda_ratio", ctypes.c_double),
+  ]
 
 
 class _HalbachActuationConfig(ctypes.Structure):
@@ -85,33 +92,60 @@ class _DenseLayer(ctypes.Structure):
   ]
 
 
+class _NetworkWeight(ctypes.Structure):
+  _fields_ = [("name", ctypes.c_char_p), ("rank", ctypes.c_int), ("shape", ctypes.c_longlong * 4), ("values", _float_p)]
+
+
+class _NetworkDescription(ctypes.Structure):
+  _fields_ = [
+    ("kind", ctypes.c_int), ("activation", ctypes.c_int), ("num_heads", ctypes.c_int), ("layer_norm", ctypes.c_int),
+    ("residual", ctypes.c_int), ("cnn_layout", ctypes.c_int), ("weight_count", ctypes.c_int),
+    ("weights", ctypes.POINTER(_NetworkWeight)),
+  ]
+
+
 _MOTION_MODELS = {"cv": 0, "ca": 1}
 _ACTIVATIONS = {"identity": 0, "relu": 1, "gelu": 2, "silu": 3, "elu": 4, "tanh": 5, "leaky_relu": 6}
 _DECODERS = {"direct": 0, "unit_vector": 1}
+_NETWORK_KINDS = {"mlp": 0, "gnn": 1, "set_transformer": 2, "cnn": 3}
+_CNN_LAYOUTS = {"staggered_10x5": 0, "checkerboard_zero_10x10": 1}
+# Defaults of MagLevPoseEstimation `ModelConfig` for keys that older checkpoints do not store.
+_MODEL_DEFAULTS = {
+  "activation": "relu", "use_batch_norm": False, "use_layer_norm": False, "use_residual_connections": False,
+  "dual_head": False, "head_kind": "linear", "covariance_head": "none", "cnn_input_layout": "staggered_10x5",
+  "cnn_pooling": "average", "cnn_downsample_after": None, "sensor_pooling": "mean",
+  "transformer_position_encoding": "coordinate_features", "num_heads": 4,
+}
 _P = ctypes.c_void_p
 _SIGNATURES = {
   "mlc_last_error": (ctypes.c_char_p, []),
   "mlc_plant_create": (_P, [ctypes.POINTER(_PlantConfig)]),
   "mlc_piecewise_constant_reference_create": (_P, [ctypes.c_int, _double_p, _double_p]),
   "mlc_reference_pose": (ctypes.c_int, [_P, ctypes.c_double, _double_p]),
+  "mlc_reference_velocity": (ctypes.c_int, [_P, ctypes.c_double, _double_p]),
   "mlc_no_coil_field_compensation_create": (_P, []),
   "mlc_compensation_compensate": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p]),
   "mlc_gauss_newton_estimator_create": (_P, [_P, ctypes.c_int, ctypes.c_double]),
   "mlc_neural_estimator_create": (
     _P, [_P, ctypes.c_int, ctypes.POINTER(_DenseLayer), _float_p, _float_p, _float_p, _float_p, ctypes.c_int, ctypes.c_int],
   ),
+  "mlc_cuda_available": (ctypes.c_int, []),
+  "mlc_cuda_gauss_newton_estimator_create": (_P, [_P, ctypes.c_int, ctypes.c_double, ctypes.c_int]),
+  "mlc_tensorrt_neural_estimator_create": (
+    _P, [_P, ctypes.POINTER(_NetworkDescription), _float_p, _float_p, _float_p, _float_p, ctypes.c_int, ctypes.c_int],
+  ),
   "mlc_oracle_estimator_create": (_P, []),
   "mlc_oracle_estimator_set_pose": (ctypes.c_int, [_P, _double_p]),
   "mlc_estimator_estimate": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p]),
-  "mlc_kalman_filter_create": (_P, [ctypes.POINTER(_KalmanConfig), ctypes.c_double]),
+  "mlc_kalman_filter_create": (_P, [ctypes.POINTER(_KalmanConfig), ctypes.c_double, _P]),
   "mlc_low_pass_difference_filter_create": (_P, [ctypes.c_double, ctypes.c_double]),
   "mlc_finite_difference_filter_create": (_P, [ctypes.c_double]),
   "mlc_motion_filter_reset": (ctypes.c_int, [_P, _double_p]),
-  "mlc_motion_filter_predict": (ctypes.c_int, [_P, _double_p]),
+  "mlc_motion_filter_predict": (ctypes.c_int, [_P, _double_p, _double_p]),
   "mlc_motion_filter_update": (ctypes.c_int, [_P, _double_p, _double_p, _double_p]),
   "mlc_cascaded_pid_controller_create": (_P, [ctypes.POINTER(_CascadedPidConfig), ctypes.c_double]),
   "mlc_controller_reset": (ctypes.c_int, [_P]),
-  "mlc_controller_compute": (ctypes.c_int, [_P, _double_p, _double_p, _double_p, _double_p, _double_p]),
+  "mlc_controller_compute": (ctypes.c_int, [_P, _double_p, _double_p, _double_p, _double_p, _double_p, _double_p]),
   "mlc_halbach_dq_actuation_create": (_P, [_P, ctypes.POINTER(_HalbachActuationConfig)]),
   "mlc_actuation_compute": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p]),
   "mlc_imc_cascade_gains": (ctypes.c_int, [ctypes.POINTER(_ImcTuningConfig), _P, ctypes.POINTER(_CascadedPidConfig)]),
@@ -122,9 +156,23 @@ _SIGNATURES = {
   "mlc_control_loop_create": (_P, []),
   "mlc_control_loop_init": (ctypes.c_int, [_P, _P, _P, _P, _P, _P, ctypes.c_int, _double_p]),
   "mlc_control_loop_reset": (ctypes.c_int, [_P, _double_p]),
-  "mlc_control_loop_step": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p, _double_p]),
+  "mlc_control_loop_step": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p, _double_p, _double_p]),
 }
 _DESTROY = ("plant", "reference", "compensation", "estimator", "motion_filter", "controller", "actuation", "control_loop")
+
+
+def _msvc_environment() -> dict[str, str]:
+  """Environment of the x64 MSVC developer prompt (nvcc needs MSVC as host compiler on Windows)."""
+  vswhere = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
+  query = [str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+           "-property", "installationPath"]
+  installation = subprocess.run(query, check=False, capture_output=True, text=True).stdout.strip() if vswhere.exists() else ""
+  if not installation:
+    raise RuntimeError("The CUDA build needs MSVC on Windows (Visual Studio Build Tools with the C++ workload)")
+  vcvars = Path(installation) / "VC/Auxiliary/Build/vcvars64.bat"
+  # cmd writes the environment in the ANSI code page ("mbcs").
+  output = subprocess.run(f'"{vcvars}" >nul && set', shell=True, check=True, capture_output=True, encoding="mbcs").stdout
+  return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
 
 
 def build_library() -> None:
@@ -134,11 +182,19 @@ def build_library() -> None:
   ninja = shutil.which("ninja", path=scripts) or shutil.which("ninja")
   if cmake is None or ninja is None:
     raise RuntimeError("CMake and Ninja are needed to build cpp/ (dev dependencies: run `uv sync`)")
+  environment = None
+  configure = [cmake, "-S", str(CPP_DIR), "-B", str(BUILD_DIR), "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+               "-DCMAKE_BUILD_TYPE=Release"]
+  if TENSORRT_ROOT:
+    configure += ["-DMAGLEVCONTROL_CUDA=ON", f"-DTensorRT_ROOT={TENSORRT_ROOT}"]
+    if sys.platform == "win32":
+      environment = _msvc_environment() | {"VSLANG": "1033"}  # English compiler messages
+      configure += ["-DCMAKE_CXX_COMPILER=cl", "-DCMAKE_CUDA_HOST_COMPILER=cl"]
   commands = [[cmake, "--build", str(BUILD_DIR)]]
   if not (BUILD_DIR / "CMakeCache.txt").exists():
-    commands.insert(0, [cmake, "-S", str(CPP_DIR), "-B", str(BUILD_DIR), "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"])
+    commands.insert(0, configure)
   for command in commands:
-    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    result = subprocess.run(command, check=False, capture_output=True, text=True, errors="replace", env=environment)
     if result.returncode != 0:
       raise RuntimeError(f"Building the C++ library failed:\n{result.stdout}\n{result.stderr}")
 
@@ -146,6 +202,12 @@ def build_library() -> None:
 @cache
 def library() -> ctypes.CDLL:
   build_library()
+  if TENSORRT_ROOT and sys.platform == "win32":  # TensorRT and CUDA runtime DLLs
+    for directory in (Path(TENSORRT_ROOT) / "bin", Path(os.environ.get("CUDA_PATH", "")) / "bin"):
+      if directory.is_dir():
+        os.add_dll_directory(str(directory))
+        # TensorRT loads its builder resources with a plain LoadLibrary, which searches PATH only.
+        os.environ["PATH"] = f"{directory}{os.pathsep}{os.environ['PATH']}"
   lib = ctypes.CDLL(str(LIBRARY_PATH))
   for name, (restype, argtypes) in _SIGNATURES.items():
     function = getattr(lib, name)
@@ -224,7 +286,8 @@ class PlantModel(_Handle):
       inertia_kg_m2=(ctypes.c_double * 3)(*arrays.inertia_kg_m2),
       linear_damping_N_s_per_m=(ctypes.c_double * 3)(*arrays.linear_damping_N_s_per_m),
       angular_damping_N_m_s_per_rad=(ctypes.c_double * 3)(*arrays.angular_damping_N_m_s_per_rad),
-      gravity_m_s2=(ctypes.c_double * 3)(*arrays.gravity_m_s2), dt_s=arrays.dt_s,
+      gravity_m_s2=(ctypes.c_double * 3)(*arrays.gravity_m_s2),
+      com_offset_local_m=(ctypes.c_double * 3)(*arrays.com_offset_local_m), dt_s=arrays.dt_s,
       **{name: _ptr(array) for name, array in keep.items()},
     )
     super().__init__(library().mlc_plant_create(ctypes.byref(config)))  # the C++ side copies the arrays
@@ -244,6 +307,11 @@ class PiecewiseConstantReference(_Handle):
     pose = _out(6)
     _check(library().mlc_reference_pose(self._handle, time_s, _ptr(pose)))
     return pose
+
+  def velocity_mmdeg_per_s(self, time_s: float) -> torch.Tensor:
+    velocity = _out(6)
+    _check(library().mlc_reference_velocity(self._handle, time_s, _ptr(velocity)))
+    return velocity
 
 
 class NoCoilFieldCompensation(_Handle):
@@ -273,10 +341,27 @@ class _Estimator(_Handle):
     return pose
 
 
+def cuda_available() -> bool:
+  """True when the library was built with the CUDA and TensorRT stages (TENSORRT_ROOT set)."""
+  return bool(library().mlc_cuda_available())
+
+
 class GaussNewtonPoseEstimator(_Estimator):
   def __init__(self, plant: SimConfig, config: GaussNewtonConfig) -> None:
+    if config.fast_field:
+      raise ValueError("fast_field is implemented only by CudaGaussNewtonPoseEstimator")
     model = PlantModel(plant)
     super().__init__(library().mlc_gauss_newton_estimator_create(model._handle, config.max_iterations, config.step_tolerance))
+
+
+class CudaGaussNewtonPoseEstimator(_Estimator):
+  """`GaussNewtonPoseEstimator` on the GPU; one CUDA graph launch per estimate. Needs the CUDA build."""
+
+  def __init__(self, plant: SimConfig, config: GaussNewtonConfig) -> None:
+    model = PlantModel(plant)
+    super().__init__(library().mlc_cuda_gauss_newton_estimator_create(
+      model._handle, config.max_iterations, config.step_tolerance, int(config.fast_field),
+    ))
 
 
 class OracleEstimator(_Estimator):
@@ -290,7 +375,11 @@ class OracleEstimator(_Estimator):
 
 
 class NeuralPoseEstimator(_Estimator):
-  """MLP on the 50-sensor window under the mover. `layers`: `(weight (out, in), bias (out,), activation)` per layer."""
+  """Network on the 50-sensor window under the mover.
+
+  `layers`: `(weight (out, in), bias (out,), activation)` per layer of the C++ CPU MLP. `from_checkpoint` with
+  `runtime="tensorrt"` runs any ported kind (MLP, GNN, set transformer, CNN) as a TensorRT engine instead.
+  """
 
   def __init__(self, plant: SimConfig, layers, normalization: dict, decoder: str, uz_from_tilt: bool = False) -> None:
     arrays = [(_floats(weight), _floats(bias), activation) for weight, bias, activation in layers]
@@ -305,16 +394,27 @@ class NeuralPoseEstimator(_Estimator):
     ))
 
   @classmethod
-  def from_checkpoint(cls, plant: SimConfig, path: str | Path) -> "NeuralPoseEstimator":
-    """Read a slim checkpoint (inference part only, see `docs/architecture.md`). Only the plain MLP with a dual linear head is ported."""
+  def from_checkpoint(cls, plant: SimConfig, path: str | Path, runtime: str = "cpu") -> "NeuralPoseEstimator":
+    """Read a slim checkpoint (inference part only, see `docs/architecture.md`).
+
+    `runtime`: "cpu" (C++ MLP; plain MLP with a dual linear head only) or "tensorrt" (all ported kinds).
+    """
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    model, weights = checkpoint["model"], checkpoint["state_dict"]
+    model, weights = _MODEL_DEFAULTS | checkpoint["model"], checkpoint["state_dict"]
+    decoders = {8: "unit_vector", 6: "direct"}
+    if model["output_dim"] not in decoders:
+      raise NotImplementedError(f"No decoding for output_dim {model['output_dim']}")
+    decoder, uz_from_tilt = decoders[model["output_dim"]], checkpoint["data"]["uz_from_tilt"]
+    if runtime == "tensorrt":
+      return cls._tensorrt(plant, model, weights, checkpoint["normalization"], decoder, uz_from_tilt)
+    if runtime != "cpu":
+      raise ValueError(f"Unknown runtime {runtime!r}")
     supported = (
       model["kind"] == "mlp" and model["head_kind"] == "linear" and model["dual_head"] and model["covariance_head"] == "none"
       and not (model["use_batch_norm"] or model["use_layer_norm"] or model["use_residual_connections"])
     )
     if not supported:
-      raise NotImplementedError(f"Network not ported: {model['kind']}")
+      raise NotImplementedError(f"Network not ported to the CPU runtime: {model['kind']}")
     hidden = [
       (weights[f"encoder.hidden_blocks.{i}.linear.weight"], weights[f"encoder.hidden_blocks.{i}.linear.bias"], model["activation"])
       for i in range(len(model["hidden_dims"]))
@@ -325,10 +425,46 @@ class NeuralPoseEstimator(_Estimator):
       torch.cat([weights["head.translation.bias"], weights["head.orientation.bias"]]),
       "identity",
     )
-    decoders = {8: "unit_vector", 6: "direct"}
-    if model["output_dim"] not in decoders:
-      raise NotImplementedError(f"No decoding for output_dim {model['output_dim']}")
-    return cls(plant, [*hidden, head], checkpoint["normalization"], decoders[model["output_dim"]], checkpoint["data"]["uz_from_tilt"])
+    return cls(plant, [*hidden, head], checkpoint["normalization"], decoder, uz_from_tilt)
+
+  @classmethod
+  def _tensorrt(cls, plant: SimConfig, model: dict, weights: dict, normalization: dict, decoder: str,
+                uz_from_tilt: bool) -> "NeuralPoseEstimator":
+    kind = model["kind"]
+    unsupported = [
+      reason for reason, failed in (
+        ("kind", kind not in _NETWORK_KINDS),
+        ("head", model["head_kind"] != "linear" or model["covariance_head"] != "none"),
+        ("batch norm", model["use_batch_norm"]),
+        ("MLP normalization or residual", kind == "mlp" and (model["use_layer_norm"] or model["use_residual_connections"])),
+        ("transformer variant", kind == "set_transformer" and (
+          model["transformer_position_encoding"] != "coordinate_features" or model["sensor_pooling"] != "mean")),
+        ("GNN pooling", kind == "gnn" and model["sensor_pooling"] != "mean"),
+        ("CNN variant", kind == "cnn" and (
+          model["use_layer_norm"] or model["use_residual_connections"] or model["cnn_downsample_after"] is not None
+          or model["cnn_pooling"] != "average" or model["cnn_input_layout"] not in _CNN_LAYOUTS)),
+      ) if failed
+    ]
+    if unsupported:
+      raise NotImplementedError(f"Network not ported to TensorRT ({kind}): {', '.join(unsupported)}")
+    arrays = {name: _floats(value) for name, value in weights.items()}
+    names = {name: name.encode() for name in arrays}
+    entries = (_NetworkWeight * len(arrays))(*[
+      _NetworkWeight(names[name], array.ndim, (ctypes.c_longlong * 4)(*array.shape), _ptr(array))
+      for name, array in arrays.items()
+    ])
+    description = _NetworkDescription(
+      kind=_NETWORK_KINDS[kind], activation=_ACTIVATIONS[model["activation"]], num_heads=model["num_heads"],
+      layer_norm=int(model["use_layer_norm"]), residual=int(model["use_residual_connections"]),
+      cnn_layout=_CNN_LAYOUTS.get(model["cnn_input_layout"], 0), weight_count=len(arrays), weights=entries,
+    )
+    stats = [_floats(normalization[key]) for key in ("input_mean", "input_std", "output_mean", "output_std")]
+    estimator = cls.__new__(cls)
+    plant_model = PlantModel(plant)
+    _Estimator.__init__(estimator, library().mlc_tensorrt_neural_estimator_create(
+      plant_model._handle, ctypes.byref(description), *(_ptr(s) for s in stats), _DECODERS[decoder], int(uz_from_tilt),
+    ))  # the C++ side copies the weights
+    return estimator
 
 
 class _MotionFilter(_Handle):
@@ -337,9 +473,11 @@ class _MotionFilter(_Handle):
   def reset(self, initial_pose_mmdeg) -> None:
     _check(library().mlc_motion_filter_reset(self._handle, _ptr(_doubles(initial_pose_mmdeg, 6))))
 
-  def predict(self) -> torch.Tensor:
+  def predict(self, input_wrench=None) -> torch.Tensor:
+    """`input_wrench`: the wrench `(6,)` that acted since the last cycle, or None (unknown)."""
     pose = _out(6)
-    _check(library().mlc_motion_filter_predict(self._handle, _ptr(pose)))
+    wrench = None if input_wrench is None else _doubles(input_wrench, 6)
+    _check(library().mlc_motion_filter_predict(self._handle, None if wrench is None else _ptr(wrench), _ptr(pose)))
     return pose
 
   def update(self, pose_mmdeg) -> tuple[torch.Tensor, torch.Tensor]:
@@ -357,10 +495,16 @@ def _kalman_struct(config: KalmanConfig) -> _KalmanConfig:
 
 
 class LinearKalmanFilter(_MotionFilter):
-  """Uses `config.process_psd` as given; `kalman_config_for_controller` applies the bandwidth rule."""
+  """Uses `config.process_psd` as given; `kalman_config_for_controller` applies the bandwidth rule.
 
-  def __init__(self, config: KalmanConfig, dt_s: float) -> None:
-    super().__init__(library().mlc_kalman_filter_create(ctypes.byref(_kalman_struct(config)), dt_s))
+  With `plant`, `predict` adds the acceleration of the input wrench (B u); without, the input is ignored.
+  """
+
+  def __init__(self, config: KalmanConfig, dt_s: float, plant: SimConfig | None = None) -> None:
+    model = None if plant is None else PlantModel(plant)  # the C++ filter copies the values it needs
+    super().__init__(library().mlc_kalman_filter_create(
+      ctypes.byref(_kalman_struct(config)), dt_s, None if model is None else model._handle,
+    ))
 
 
 class LowPassDifferenceFilter(_MotionFilter):
@@ -389,13 +533,13 @@ class CascadedPidController(_Handle):
   def reset(self) -> None:
     _check(library().mlc_controller_reset(self._handle))
 
-  def compute(self, pose_mmdeg, velocity, reference_mmdeg, achieved_wrench=None) -> torch.Tensor:
+  def compute(self, pose_mmdeg, velocity, reference_mmdeg, reference_velocity, achieved_wrench=None) -> torch.Tensor:
     """Wrench `(6,)`; `achieved_wrench` (None in the first cycle) feeds the anti-windup."""
     achieved = None if achieved_wrench is None else _doubles(achieved_wrench, 6)
     wrench = _out(6)
     _check(library().mlc_controller_compute(
       self._handle, _ptr(_doubles(pose_mmdeg, 6)), _ptr(_doubles(velocity, 6)), _ptr(_doubles(reference_mmdeg, 6)),
-      None if achieved is None else _ptr(achieved), _ptr(wrench),
+      _ptr(_doubles(reference_velocity, 6)), None if achieved is None else _ptr(achieved), _ptr(wrench),
     ))
     return wrench
 
@@ -424,7 +568,9 @@ class HalbachDqActuation(_Handle):
 
 
 def imc_cascade_gains(tuning: ImcTuningConfig, plant: SimConfig) -> CascadedPidConfig:
-  struct = _ImcTuningConfig(_axes(tuning.lambda_velocity_s), tuning.position_to_velocity_ratio)
+  struct = _ImcTuningConfig(
+    _axes(tuning.lambda_velocity_s), tuning.position_to_velocity_ratio, tuning.integral_time_to_lambda_ratio,
+  )
   gains, model = _CascadedPidConfig(), PlantModel(plant)
   _check(library().mlc_imc_cascade_gains(ctypes.byref(struct), model._handle, ctypes.byref(gains)))
   return CascadedPidConfig(
@@ -481,11 +627,12 @@ class ControlLoop(_Handle):
   def reset(self, initial_pose_mmdeg) -> None:
     _check(library().mlc_control_loop_reset(self._handle, _ptr(_doubles(initial_pose_mmdeg, 6))))
 
-  def step(self, hall_counts, coil_currents_abc, reference_mmdeg) -> tuple[torch.Tensor, CycleResult]:
+  def step(self, hall_counts, coil_currents_abc, reference_mmdeg, reference_velocity) -> tuple[torch.Tensor, CycleResult]:
     hall = _doubles(hall_counts, self.tile_count * 150)
     currents = _doubles(coil_currents_abc, self.tile_count * 72)
     command, cycle = _out(self.tile_count, 24, 3), _out(5, 6)
     _check(library().mlc_control_loop_step(
-      self._handle, self.tile_count, _ptr(hall), _ptr(currents), _ptr(_doubles(reference_mmdeg, 6)), _ptr(command), _ptr(cycle),
+      self._handle, self.tile_count, _ptr(hall), _ptr(currents), _ptr(_doubles(reference_mmdeg, 6)),
+      _ptr(_doubles(reference_velocity, 6)), _ptr(command), _ptr(cycle),
     ))
     return command, CycleResult(*cycle)

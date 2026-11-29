@@ -11,7 +11,7 @@ class FiniteDifferenceFilter final : public MotionFilter {
   explicit FiniteDifferenceFilter(double dt_s) : dt_s_(dt_s) {}
   void reset(const Pose& initial_pose_mmdeg) override { previous_ = initial_pose_mmdeg; }
   // No motion model: the last pose.
-  Pose predict() override { return previous_; }
+  Pose predict(const std::optional<Wrench>&) override { return previous_; }
   MotionEstimate update(const Pose& pose_mmdeg) override;
 
  private:
@@ -24,7 +24,7 @@ class LowPassDifferenceFilter final : public MotionFilter {
  public:
   LowPassDifferenceFilter(const LowPassConfig& config, double dt_s);
   void reset(const Pose& initial_pose_mmdeg) override;
-  Pose predict() override { return difference_.predict(); }
+  Pose predict(const std::optional<Wrench>& input) override { return difference_.predict(input); }
   MotionEstimate update(const Pose& pose_mmdeg) override;
 
  private:

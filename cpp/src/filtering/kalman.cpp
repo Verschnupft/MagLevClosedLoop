@@ -12,8 +12,16 @@ constexpr double kMmDegToSi[6] = {1e-3, 1e-3, 1e-3, std::numbers::pi / 180.0, st
 
 }  // namespace
 
-LinearKalmanFilter::LinearKalmanFilter(const KalmanConfig& config, double dt_s) {
+LinearKalmanFilter::LinearKalmanFilter(const KalmanConfig& config, double dt_s, const PlantModel* plant) {
+  if (plant != nullptr) {
+    use_input_ = true;
+    inverse_mass_ = 1.0 / plant->mover_mass_kg;
+    gravity_m_s2_ = plant->gravity_m_s2;
+    com_offset_m_ = plant->com_offset_local_m;
+    for (std::size_t i = 0; i < 3; ++i) inverse_inertia_[i] = 1.0 / plant->inertia_kg_m2[i];
+  }
   const double t = dt_s;
+  g_ = {t * t / 2, t, 0.0};
   Matrix q{};
   if (config.motion_model == MotionModel::kConstantVelocity) {
     order_ = 2;
@@ -39,7 +47,19 @@ void LinearKalmanFilter::reset(const Pose& initial_pose_mmdeg) {
   started_ = false;
 }
 
-Pose LinearKalmanFilter::predict() {
+Pose LinearKalmanFilter::predict(const std::optional<Wrench>& input) {
+  Axes u{};  // known acceleration in m/s^2 and rad/s^2
+  if (use_input_ && input) {
+    const Wrench& w = *input;
+    const Vec3& c = com_offset_m_;
+    // Torque about the centre of mass: tau - c x F (c in the world frame for small tilt).
+    const Vec3 torque = {w[3] - (c[1] * w[2] - c[2] * w[1]), w[4] - (c[2] * w[0] - c[0] * w[2]),
+                         w[5] - (c[0] * w[1] - c[1] * w[0])};
+    for (std::size_t i = 0; i < 3; ++i) {
+      u[i] = w[i] * inverse_mass_ + gravity_m_s2_[i];
+      u[3 + i] = torque[i] * inverse_inertia_[i];
+    }
+  }
   if (started_) {
     for (std::size_t axis = 0; axis < 6; ++axis) {
       Vector x{};
@@ -54,6 +74,7 @@ Pose LinearKalmanFilter::predict() {
           p[i][j] = q_[axis][i][j];
           for (std::size_t k = 0; k < order_; ++k) p[i][j] += fp[i][k] * f_[j][k];
         }
+      for (std::size_t i = 0; i < order_; ++i) x[i] += g_[i] * u[axis];
       x_[axis] = x;
       p_[axis] = p;
     }

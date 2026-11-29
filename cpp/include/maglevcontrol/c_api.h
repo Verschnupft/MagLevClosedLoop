@@ -44,6 +44,7 @@ typedef struct {
   double linear_damping_N_s_per_m[3];
   double angular_damping_N_m_s_per_rad[3];
   double gravity_m_s2[3];
+  double com_offset_local_m[3];
   double dt_s;
 } mlc_plant_config;
 
@@ -69,6 +70,7 @@ typedef struct {
 typedef struct {
   double lambda_velocity_s[6];
   double position_to_velocity_ratio;
+  double integral_time_to_lambda_ratio;
 } mlc_imc_tuning_config;
 
 typedef struct {
@@ -94,6 +96,27 @@ typedef struct {
   int activation;
 } mlc_dense_layer;
 
+enum { MLC_NETWORK_MLP = 0, MLC_NETWORK_GNN, MLC_NETWORK_SET_TRANSFORMER, MLC_NETWORK_CNN };
+enum { MLC_CNN_STAGGERED_10X5 = 0, MLC_CNN_CHECKERBOARD_ZERO_10X10 = 1 };
+
+typedef struct {
+  const char* name; /* PyTorch state_dict name of the MagLevPoseEstimation model */
+  int rank;
+  long long shape[4];
+  const float* values; /* row-major */
+} mlc_network_weight;
+
+typedef struct {
+  int kind;
+  int activation;
+  int num_heads;  /* set transformer */
+  int layer_norm; /* GNN */
+  int residual;   /* GNN */
+  int cnn_layout;
+  int weight_count;
+  const mlc_network_weight* weights;
+} mlc_network_description;
+
 MLC_API const char* mlc_last_error(void);
 
 MLC_API mlc_plant* mlc_plant_create(const mlc_plant_config* config);
@@ -101,6 +124,7 @@ MLC_API void mlc_plant_destroy(mlc_plant* plant);
 
 MLC_API mlc_reference* mlc_piecewise_constant_reference_create(int count, const double* times_s, const double* poses);
 MLC_API int mlc_reference_pose(const mlc_reference* reference, double time_s, double* pose_out);
+MLC_API int mlc_reference_velocity(const mlc_reference* reference, double time_s, double* velocity_out);
 MLC_API void mlc_reference_destroy(mlc_reference* reference);
 
 MLC_API mlc_compensation* mlc_no_coil_field_compensation_create(void);
@@ -113,17 +137,31 @@ MLC_API mlc_estimator* mlc_neural_estimator_create(const mlc_plant* plant, int l
                                                    const float* input_mean, const float* input_std,
                                                    const float* output_mean, const float* output_std, int decoder,
                                                    int uz_from_tilt);
+/* 1 when the library was built with the CUDA and TensorRT stages (MAGLEVCONTROL_CUDA), else 0. Without them the two
+ * functions below fail. */
+MLC_API int mlc_cuda_available(void);
+/* Gauss-Newton on the GPU. fast_field != 0: field evaluated at each sensor package centre and shifted linearly to the
+ * Hall elements (an approximation). */
+MLC_API mlc_estimator* mlc_cuda_gauss_newton_estimator_create(const mlc_plant* plant, int max_iterations,
+                                                              double step_tolerance, int fast_field);
+/* Neural estimator whose network runs as a TensorRT engine (float32). */
+MLC_API mlc_estimator* mlc_tensorrt_neural_estimator_create(const mlc_plant* plant, const mlc_network_description* network,
+                                                            const float* input_mean, const float* input_std,
+                                                            const float* output_mean, const float* output_std,
+                                                            int decoder, int uz_from_tilt);
 MLC_API mlc_estimator* mlc_oracle_estimator_create(void);
 MLC_API int mlc_oracle_estimator_set_pose(mlc_estimator* estimator, const double* pose);
 MLC_API int mlc_estimator_estimate(mlc_estimator* estimator, int tile_count, const double* hall_counts,
                                    const double* prior, const double* initial, double* pose_out);
 MLC_API void mlc_estimator_destroy(mlc_estimator* estimator);
 
-MLC_API mlc_motion_filter* mlc_kalman_filter_create(const mlc_kalman_config* config, double dt_s);
+// `plant` may be NULL: then the filter has no input model. With a plant, `predict` uses the input wrench.
+MLC_API mlc_motion_filter* mlc_kalman_filter_create(const mlc_kalman_config* config, double dt_s, const mlc_plant* plant);
 MLC_API mlc_motion_filter* mlc_low_pass_difference_filter_create(double cutoff_hz, double dt_s);
 MLC_API mlc_motion_filter* mlc_finite_difference_filter_create(double dt_s);
 MLC_API int mlc_motion_filter_reset(mlc_motion_filter* filter, const double* initial_pose);
-MLC_API int mlc_motion_filter_predict(mlc_motion_filter* filter, double* pose_out);
+// `input_wrench` (6 values) may be NULL (unknown input).
+MLC_API int mlc_motion_filter_predict(mlc_motion_filter* filter, const double* input_wrench, double* pose_out);
 MLC_API int mlc_motion_filter_update(mlc_motion_filter* filter, const double* pose, double* pose_out, double* velocity_out);
 MLC_API void mlc_motion_filter_destroy(mlc_motion_filter* filter);
 
@@ -131,7 +169,8 @@ MLC_API mlc_controller* mlc_cascaded_pid_controller_create(const mlc_cascaded_pi
 MLC_API int mlc_controller_reset(mlc_controller* controller);
 /* achieved_wrench may be NULL (first cycle). */
 MLC_API int mlc_controller_compute(mlc_controller* controller, const double* pose, const double* velocity,
-                                   const double* reference, const double* achieved_wrench, double* wrench_out);
+                                   const double* reference, const double* reference_velocity,
+                                   const double* achieved_wrench, double* wrench_out);
 MLC_API void mlc_controller_destroy(mlc_controller* controller);
 
 MLC_API mlc_actuation* mlc_halbach_dq_actuation_create(const mlc_plant* plant, const mlc_halbach_actuation_config* config);
@@ -156,8 +195,8 @@ MLC_API int mlc_control_loop_init(mlc_control_loop* loop, mlc_compensation* comp
 MLC_API int mlc_control_loop_reset(mlc_control_loop* loop, const double* initial_pose);
 /* cycle_out (30): estimated pose, filtered pose, velocity, wrench, achieved wrench. */
 MLC_API int mlc_control_loop_step(mlc_control_loop* loop, int tile_count, const double* hall_counts,
-                                  const double* coil_currents_abc, const double* reference, double* command_out,
-                                  double* cycle_out);
+                                  const double* coil_currents_abc, const double* reference,
+                                  const double* reference_velocity, double* command_out, double* cycle_out);
 MLC_API void mlc_control_loop_destroy(mlc_control_loop* loop);
 
 #ifdef __cplusplus

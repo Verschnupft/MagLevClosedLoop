@@ -32,10 +32,10 @@ class ControlLoop {
   bool initialized() const { return estimator_ != nullptr; }
   // Back to the start state with the same stages.
   void reset(const Pose& initial_pose_mmdeg);
-  // Cyclic call: measured Hall data, coil currents and the reference in; the coil command (written to `command`) and
-  // the cycle signals (estimated and filtered pose, velocity, wrench) out.
+  // Cyclic call: measured Hall data, coil currents, the reference and its velocity in; the coil command (written to
+  // `command`) and the cycle signals (estimated and filtered pose, velocity, wrench) out.
   CycleResult step(std::span<const double> hall_counts, std::span<const double> coil_currents_abc,
-                   const Pose& reference_mmdeg, std::span<double> command);
+                   const Pose& reference_mmdeg, const Axes& reference_velocity, std::span<double> command);
 
  private:
   CoilFieldCompensation* compensation_ = nullptr;
@@ -45,7 +45,10 @@ class ControlLoop {
   Actuation* actuation_ = nullptr;
   std::vector<double> compensated_;
   Pose pose_{};
-  std::optional<Wrench> achieved_wrench_;
+  std::optional<Wrench> achieved_wrench_;  // of the last cycle
+  // Of the cycle before: the command of cycle k acts from k + 1 to k + 2, and the Hall data of cycle k are sampled
+  // before the command of cycle k - 1 acts. So the interval from k - 1 to k carries the command of cycle k - 2.
+  std::optional<Wrench> acting_wrench_;
 };
 
 }  // namespace maglevcontrol

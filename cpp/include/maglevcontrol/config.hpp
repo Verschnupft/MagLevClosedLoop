@@ -21,6 +21,9 @@ struct KalmanConfig {
 struct GaussNewtonConfig {
   int max_iterations = 1;
   double step_tolerance = 0.0;  // norm of the pose update in m and rad
+  // Approximation (CUDA estimator only): evaluate the field and its spatial gradient once at each sensor package
+  // centre and shift it linearly to the three Hall elements, B(e) = B(c) + grad B (e - c).
+  bool fast_field = false;
 };
 
 struct LowPassConfig {
@@ -40,6 +43,7 @@ struct CascadedPidConfig {
 struct ImcTuningConfig {
   Axes lambda_velocity_s{};
   double position_to_velocity_ratio = 0.0;
+  double integral_time_to_lambda_ratio = 0.0;  // infinity: pure IMC (integral time m / c)
 };
 
 struct HalbachActuationConfig {

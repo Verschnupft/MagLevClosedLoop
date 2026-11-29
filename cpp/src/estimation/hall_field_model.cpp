@@ -4,6 +4,7 @@
 #include <numbers>
 #include <stdexcept>
 
+#include "maglevcontrol/estimation/cuboid_field.hpp"
 #include "maglevcontrol/rotation.hpp"
 
 namespace maglevcontrol {
@@ -63,64 +64,9 @@ Jet atan2(const Jet& y, const Jet& x) {
 
 using JetVec3 = std::array<Jet, 3>;
 
-// Same guards as MagLevSim `cuboid_field_exact`.
-Jet safe_log(const Jet& value) { return log(value + Jet(1e-20)); }
-Jet safe_atan2(const Jet& n, const Jet& d) {
-  constexpr double kEpsAtan2 = 1e-14;
-  if (n.v * n.v + d.v * d.v < kEpsAtan2) return atan2(n, Jet(d.v >= 0.0 ? std::sqrt(kEpsAtan2) : -std::sqrt(kEpsAtan2)));
-  return atan2(n, d);
-}
-Jet atan_sum(const std::array<Jet, 16>& t) {
-  return safe_atan2(t[0], t[1]) - safe_atan2(t[2], t[3]) - safe_atan2(t[4], t[5]) + safe_atan2(t[6], t[7]) -
-         safe_atan2(t[8], t[9]) + safe_atan2(t[10], t[11]) + safe_atan2(t[12], t[13]) - safe_atan2(t[14], t[15]);
-}
-
-// Exact field of a homogeneously polarized cuboid (port of MagLevSim `cuboid_field_exact`), in tesla.
-// Terms whose polarization component is zero are skipped; they contribute exactly zero.
 JetVec3 cuboid_field(JetVec3 q, const Vec3& dimensions, const Vec3& polarization) {
-  const bool flip_x = q[0].v < 0, flip_y = q[1].v > 0, flip_z = q[2].v > 0;
-  if (flip_x) q[0] = -q[0];
-  if (flip_y) q[1] = -q[1];
-  if (flip_z) q[2] = -q[2];
-  const double a = dimensions[0] / 2, b = dimensions[1] / 2, c = dimensions[2] / 2;
-  const Jet xma = q[0] - a, xpa = q[0] + a, ymb = q[1] - b, ypb = q[1] + b, zmc = q[2] - c, zpc = q[2] + c;
-  const Jet xma2 = xma * xma, xpa2 = xpa * xpa, ymb2 = ymb * ymb, ypb2 = ypb * ypb, zmc2 = zmc * zmc, zpc2 = zpc * zpc;
-  const Jet mmm = sqrt(xma2 + ymb2 + zmc2), pmp = sqrt(xpa2 + ymb2 + zpc2), pmm = sqrt(xpa2 + ymb2 + zmc2),
-            mmp = sqrt(xma2 + ymb2 + zpc2), mpm = sqrt(xma2 + ypb2 + zmc2), ppp = sqrt(xpa2 + ypb2 + zpc2),
-            ppm = sqrt(xpa2 + ypb2 + zmc2), mpp = sqrt(xma2 + ypb2 + zpc2);
-
-  const double jx = polarization[0], jy = polarization[1], jz = polarization[2];
-  const double sx = flip_x ? -1.0 : 1.0, sy = flip_y ? -1.0 : 1.0, sz = flip_z ? -1.0 : 1.0;
-  JetVec3 field{};
-  if (jy != 0.0 || jz != 0.0) {
-    const Jet ff2x = safe_log((xma + mmm) * (xpa + ppm) * (xpa + pmp) * (xma + mpp)) -
-                     safe_log((xpa + pmm) * (xma + mpm) * (xma + mmp) * (xpa + ppp));
-    field[1] += ff2x * (-jz * sy * sz);
-    field[2] += ff2x * (-jy * sy * sz);
-  }
-  if (jx != 0.0 || jz != 0.0) {
-    const Jet ff2y = safe_log((-ymb + mmm) * (-ypb + ppm) * (-ymb + pmp) * (-ypb + mpp)) -
-                     safe_log((-ymb + pmm) * (-ypb + mpm) * (ymb - mmp) * (ypb - ppp));
-    field[0] += ff2y * (jz * sx * sz);
-    field[2] += ff2y * (jx * sx * sz);
-  }
-  if (jx != 0.0 || jy != 0.0) {
-    const Jet ff2z = safe_log((-zmc + mmm) * (-zmc + ppm) * (-zpc + pmp) * (-zpc + mpp)) -
-                     safe_log((-zmc + pmm) * (zmc - mpm) * (-zpc + mmp) * (zpc - ppp));
-    field[0] += ff2z * (jy * sx * sy);
-    field[1] += ff2z * (jx * sx * sy);
-  }
-  if (jx != 0.0)
-    field[0] += jx * atan_sum({ymb * zmc, xma * mmm, ymb * zmc, xpa * pmm, ypb * zmc, xma * mpm, ypb * zmc, xpa * ppm,
-                               ymb * zpc, xma * mmp, ymb * zpc, xpa * pmp, ypb * zpc, xma * mpp, ypb * zpc, xpa * ppp});
-  if (jy != 0.0)
-    field[1] += jy * atan_sum({xma * zmc, ymb * mmm, xpa * zmc, ymb * pmm, xma * zmc, ypb * mpm, xpa * zmc, ypb * ppm,
-                               xma * zpc, ymb * mmp, xpa * zpc, ymb * pmp, xma * zpc, ypb * mpp, xpa * zpc, ypb * ppp});
-  if (jz != 0.0)
-    field[2] += jz * atan_sum({xma * ymb, zmc * mmm, xpa * ymb, zmc * pmm, xma * ypb, zmc * mpm, xpa * ypb, zmc * ppm,
-                               xma * ymb, zpc * mmp, xpa * ymb, zpc * pmp, xma * ypb, zpc * mpp, xpa * ypb, zpc * ppp});
-  constexpr double kInv4Pi = 1.0 / (4.0 * std::numbers::pi);
-  for (auto& component : field) component = component * kInv4Pi;
+  JetVec3 field;
+  cuboid::field(q.data(), dimensions.data(), polarization.data(), field.data());
   return field;
 }
 

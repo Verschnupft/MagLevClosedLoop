@@ -32,6 +32,7 @@ struct PlantModel {
   Vec3 linear_damping_N_s_per_m{};
   Vec3 angular_damping_N_m_s_per_rad{};
   Vec3 gravity_m_s2{};
+  Vec3 com_offset_local_m{};  // centre of mass relative to the pose reference point, mover frame
   double dt_s = 0.0;
 
   std::size_t tile_count() const { return static_cast<std::size_t>(grid_rows) * static_cast<std::size_t>(grid_cols); }

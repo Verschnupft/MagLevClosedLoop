@@ -17,6 +17,7 @@ class LoopLog:
   filtered_pose: torch.Tensor
   velocity: torch.Tensor
   wrench: torch.Tensor
+  achieved_wrench: torch.Tensor
   command: torch.Tensor
 
 
@@ -46,17 +47,18 @@ class ClosedLoop:
     for cycle in range(cycles):
       time_s = cycle * self.sim.config.dt
       reference = self.reference.pose_mmdeg(time_s)
+      reference_velocity = self.reference.velocity_mmdeg_per_s(time_s)
       # The simulator samples Hall data at the pose before integrating this cycle.
       measured_pose = self.sim.actual_pose_global_mmdeg().detach().cpu().double()
       result = self.sim.step(reference, command_dqphi=command)
       if isinstance(self.estimator, OracleEstimator):  # ground truth only for the oracle
         self.estimator.set_true_pose(self.sim.actual_pose_global_mmdeg())
       # The command of this cycle acts in the next one: one sample of transport delay, as on the hardware.
-      command, cycle_result = loop.step(result.hall_sensor_measurements, result.currents_abc, reference)
+      command, cycle_result = loop.step(result.hall_sensor_measurements, result.currents_abc, reference, reference_velocity)
 
       values = (
         torch.tensor(time_s), reference, measured_pose, cycle_result.estimated_pose, cycle_result.filtered_pose,
-        cycle_result.velocity, cycle_result.wrench, command,
+        cycle_result.velocity, cycle_result.wrench, cycle_result.achieved_wrench, command,
       )
       for name, value in zip(rows, values, strict=True):
         rows[name].append(value)

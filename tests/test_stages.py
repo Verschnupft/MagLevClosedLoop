@@ -11,6 +11,7 @@ from maglevclosedloop.factory import REPOSITORY_ROOT, build_closed_loop
 from maglevclosedloop.native import (
   CascadedPidController,
   ControlLoop,
+  CudaGaussNewtonPoseEstimator,
   FiniteDifferenceFilter,
   GaussNewtonPoseEstimator,
   HalbachDqActuation,
@@ -18,6 +19,7 @@ from maglevclosedloop.native import (
   LowPassDifferenceFilter,
   NeuralPoseEstimator,
   PiecewiseConstantReference,
+  cuda_available,
   imc_cascade_gains,
   process_psd_for_bandwidth,
 )
@@ -171,6 +173,32 @@ def test_imc_reproduces_the_whitebox_velocity_gains():
     assert abs(gains.velocity_kp[axis] - whitebox[axis]) < 0.01 * whitebox[axis]
 
 
+def test_imc_integral_time_is_limited_to_a_multiple_of_lambda():
+  plant = ClosedLoopConfig().plant()
+  lambdas = (5e-3, 5e-3, 2e-3, 5e-3, 5e-3, 5e-3)
+  imc = imc_cascade_gains(ImcTuningConfig(lambda_velocity_s=lambdas, integral_time_to_lambda_ratio=math.inf), plant)
+  simc = imc_cascade_gains(ImcTuningConfig(lambda_velocity_s=lambdas, integral_time_to_lambda_ratio=6.0), plant)
+  for axis in range(6):
+    damping = (plant.linear_damping + plant.angular_damping)[axis] * (1e-3 if axis < 3 else math.pi / 180)
+    assert abs(imc.velocity_ki[axis] - damping / lambdas[axis]) < 1e-12  # pure IMC: ki = c / lambda
+    assert abs(simc.velocity_ki[axis] - simc.velocity_kp[axis] / (6.0 * lambdas[axis])) < 1e-12
+  assert simc.velocity_kp == imc.velocity_kp and simc.position_kp_per_s == imc.position_kp_per_s
+
+
+def test_controller_feeds_forward_the_reference_velocity():
+  config = ClosedLoopConfig()
+  gains = imc_cascade_gains(config.controller_tuning, config.plant())
+  pose = torch.tensor(HOVER, dtype=torch.float64)
+  reference_velocity = torch.tensor([50.0, -20.0, 1.0, 2.0, -3.0, 10.0], dtype=torch.float64)
+  # On the moving reference without error the controller adds nothing to the offset.
+  wrench = CascadedPidController(gains, dt_s=250e-6).compute(pose, reference_velocity, pose, reference_velocity)
+  assert torch.allclose(wrench, torch.tensor(gains.wrench_offset, dtype=torch.float64), atol=1e-12)
+  # At rest, the reference velocity alone drives the velocity loop.
+  wrench = CascadedPidController(gains, dt_s=250e-6).compute(pose, torch.zeros(6), pose, reference_velocity)
+  expected = torch.tensor(gains.velocity_kp, dtype=torch.float64) * reference_velocity
+  assert torch.allclose(wrench - torch.tensor(gains.wrench_offset, dtype=torch.float64), expected, atol=1e-12)
+
+
 def test_actuation_limits_coil_commands_with_lift_priority():
   config = ClosedLoopConfig()
   actuation = HalbachDqActuation(config.plant(), config.actuation)
@@ -191,7 +219,7 @@ def test_anti_windup_stops_the_integral_while_saturated():
     controller = CascadedPidController(gains, dt_s=250e-6)
     achieved = None
     for _ in range(4000):
-      wrench = controller.compute(pose, torch.zeros(6), reference, achieved)
+      wrench = controller.compute(pose, torch.zeros(6), reference, torch.zeros(6), achieved)
       achieved = torch.tensor(gains.wrench_offset, dtype=torch.float64) if saturated else wrench
     # No D part and no x offset: the wrench is the P part plus the integral.
     integrals[saturated] = wrench[0].item() - gains.velocity_kp[0] * gains.position_kp_per_s[0] * 5.0
@@ -204,6 +232,33 @@ def test_one_gauss_newton_step_from_a_close_prior():
   estimator = GaussNewtonPoseEstimator(config.plant(), config.gauss_newton)  # default: one step, as cpp_parallel_taylor_1
   prior = pose + 0.01 * PRIOR_ERROR  # one control cycle of motion is far below this
   assert (estimator.estimate(mover_field(config, pose.tolist()), prior, prior) - pose).abs().max() < 1e-4
+
+
+def test_kalman_filter_with_input_follows_a_known_acceleration():
+  dt, steps = 250e-6, 400
+  plant = ClosedLoopConfig().plant()
+  arrays = plant_arrays(plant)
+  m, inertia, c_z = arrays.mover_mass_kg, arrays.inertia_kg_m2, arrays.com_offset_local_m[2]
+  acceleration = torch.tensor([0.5, -0.3, 0.2, 2.0, -1.0, 4.0], dtype=torch.float64)  # m/s^2 and rad/s^2
+  force = m * (acceleration[:3] - torch.tensor(arrays.gravity_m_s2, dtype=torch.float64))
+  # The wrench torque refers to the pose reference point; the centre of mass is c_z above it.
+  torque = torch.tensor(inertia, dtype=torch.float64) * acceleration[3:] - c_z * torch.stack([force[1], -force[0], torch.tensor(0.0)])
+  wrench = torch.cat([force, torque])
+  si = torch.tensor([1e-3] * 3 + [math.pi / 180] * 3, dtype=torch.float64)
+  start = torch.tensor(HOVER, dtype=torch.float64)
+  config = KalmanConfig(bandwidth_factor=None, process_psd=(1e-12,) * 6)  # almost no unknown acceleration
+  # Without a plant the input is ignored: same output as with no input.
+  filters = {"input": LinearKalmanFilter(config, dt, plant), "ignored": LinearKalmanFilter(config, dt),
+             "none": LinearKalmanFilter(config, dt)}
+  velocities = {}
+  for name, kalman in filters.items():
+    kalman.reset(start)
+    for k in range(steps):
+      kalman.predict(None if name == "none" else wrench)
+      _, velocities[name] = kalman.update(start + 0.5 * acceleration * (k * dt) ** 2 / si)
+  expected = acceleration * (steps - 1) * dt
+  assert ((velocities["input"] * si - expected) / expected).abs().max() < 1e-6
+  assert torch.equal(velocities["ignored"], velocities["none"])
 
 
 def test_kalman_filter_aligns_the_yaw_branch():
@@ -221,6 +276,7 @@ def test_reference_holds_each_setpoint_until_the_next():
   assert reference.pose_mmdeg(-1.0)[0] == 1.0
   assert reference.pose_mmdeg(0.049)[0] == 1.0
   assert reference.pose_mmdeg(0.05)[0] == 2.0
+  assert torch.equal(reference.velocity_mmdeg_per_s(0.05), torch.zeros(6, dtype=torch.float64))
 
 
 def test_closed_loop_hovers_with_the_oracle():
@@ -232,3 +288,51 @@ def test_closed_loop_hovers_with_the_oracle():
 def test_control_loop_needs_init():
   with pytest.raises(RuntimeError, match="init was not called"):
     ControlLoop().reset(HOVER)
+
+
+needs_cuda = pytest.mark.skipif(not cuda_available(), reason="CPU build (set TENSORRT_ROOT for the CUDA build)")
+
+
+@needs_cuda
+@pytest.mark.parametrize("iterations", [1, 10])
+def test_cuda_gauss_newton_matches_the_cpu_estimator_on_a_grid(iterations):
+  pose = (300.0, 250.0, 3.5, -0.4, 0.2, 5.0)
+  config = ClosedLoopConfig(grid_rows=2, grid_cols=3)
+  gauss_newton = dataclasses.replace(config.gauss_newton, max_iterations=iterations)
+  hall = mover_field(config, pose) + 4.0 * torch.randn(6, 50, 3, generator=torch.Generator().manual_seed(1), dtype=torch.float64)
+  prior = torch.tensor(pose, dtype=torch.float64) + 0.1 * PRIOR_ERROR
+  cpu = GaussNewtonPoseEstimator(config.plant(), gauss_newton).estimate(hall, prior, prior)
+  cuda = CudaGaussNewtonPoseEstimator(config.plant(), gauss_newton).estimate(hall, prior, prior)
+  assert (cuda - cpu).abs().max() < 1e-9  # same model in double precision; only the summation order differs
+
+
+@needs_cuda
+def test_fast_field_stays_close_to_the_exact_model():
+  pose = (121.3, 118.7, 4.2, 0.3, -0.2, 1.5)
+  config = ClosedLoopConfig()
+  fast = dataclasses.replace(config.gauss_newton, max_iterations=10, fast_field=True)
+  prior = torch.tensor(pose, dtype=torch.float64) + PRIOR_ERROR
+  error = CudaGaussNewtonPoseEstimator(config.plant(), fast).estimate(mover_field(config, pose), prior, prior) - prior + PRIOR_ERROR
+  assert error.abs().max() < 1e-3  # noise-free model error of the linear shift (measured 0.16 um in z)
+
+
+@needs_cuda
+@pytest.mark.parametrize("network", ["mlp", "gnn", "transformer_s", "cnn"])
+def test_tensorrt_networks_estimate_the_pose(network):
+  pose = (121.3, 118.7, 4.2, 0.3, -0.2, 1.5)
+  config = ClosedLoopConfig()
+  estimator = NeuralPoseEstimator.from_checkpoint(config.plant(), REPOSITORY_ROOT / f"checkpoints/log{network}_seed42.pt", "tensorrt")
+  prior = torch.tensor(pose, dtype=torch.float64) + PRIOR_ERROR
+  error = estimator.estimate(mover_field(config, pose), prior, prior) - torch.tensor(pose, dtype=torch.float64)
+  assert error.abs().max() < TOLERANCE["neural"]
+
+
+@needs_cuda
+def test_tensorrt_mlp_matches_the_cpu_mlp():
+  pose = (300.0, 250.0, 3.5, -0.4, 0.2, 5.0)
+  config = ClosedLoopConfig(grid_rows=2, grid_cols=3)
+  path = REPOSITORY_ROOT / config.neural.checkpoint_path
+  hall, prior = mover_field(config, pose), torch.tensor(pose, dtype=torch.float64) + PRIOR_ERROR
+  cpu = NeuralPoseEstimator.from_checkpoint(config.plant(), path).estimate(hall, prior, prior)
+  tensorrt = NeuralPoseEstimator.from_checkpoint(config.plant(), path, "tensorrt").estimate(hall, prior, prior)
+  assert (tensorrt - cpu).abs().max() < 1e-3  # float32 networks; only the summation order differs

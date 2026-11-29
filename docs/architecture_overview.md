@@ -37,6 +37,7 @@ classDiagram
   class Reference {
     <<abstract>>
     pose_mmdeg(time_s) Pose
+    velocity_mmdeg_per_s(time_s) Axes
   }
   class CoilFieldCompensation {
     <<abstract>>
@@ -55,7 +56,7 @@ classDiagram
   class Controller {
     <<abstract>>
     reset()
-    compute(pose_mmdeg, velocity, reference_mmdeg, achieved_wrench) Wrench
+    compute(pose_mmdeg, velocity, reference_mmdeg, reference_velocity, achieved_wrench) Wrench
   }
   class Actuation {
     <<abstract>>
@@ -64,7 +65,7 @@ classDiagram
   class ControlLoop {
     init(compensation, estimator, motion_filter, controller, actuation, hall_value_count, initial_pose_mmdeg)
     reset(initial_pose_mmdeg)
-    step(hall_counts, coil_currents_abc, reference_mmdeg, command) CycleResult
+    step(hall_counts, coil_currents_abc, reference_mmdeg, reference_velocity, command) CycleResult
   }
 
   ControlLoop o-- CoilFieldCompensation

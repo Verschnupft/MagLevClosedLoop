@@ -54,6 +54,7 @@ GaussNewtonPoseEstimator::GaussNewtonPoseEstimator(const PlantModel& plant, cons
       hall_values_(plant.sensor_positions_m.size() * 3),
       half_array_mm_{plant.array_width_m() * 500.0, plant.array_height_m() * 500.0} {
   if (config.max_iterations < 1) throw std::invalid_argument("max_iterations must be at least 1");
+  if (config.fast_field) throw std::invalid_argument("fast_field is implemented only by the CUDA estimator");
   if (!field_model_ || field_model_->sensor_count() != plant.sensor_positions_m.size())
     throw std::invalid_argument("field model does not match the plant");
 }
