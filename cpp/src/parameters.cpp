@@ -217,6 +217,10 @@ Status read(ParameterFile& file, KalmanConfig& config) {
       .status;
 }
 
+Status read(ParameterFile& file, LowPassConfig& config) {
+  return Reader{file}("low_pass.cutoff_rad_s", config.cutoff_rad_s).status;
+}
+
 Status read(ParameterFile& file, GaussNewtonConfig& config) {
   config.fast_field = false;  // CUDA only
   return Reader{file}("gauss_newton.max_iterations", config.max_iterations)(

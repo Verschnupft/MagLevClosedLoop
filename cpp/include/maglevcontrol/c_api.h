@@ -80,6 +80,10 @@ typedef struct {
 } mlc_kalman_config;
 
 typedef struct {
+  double cutoff_rad_s[6];
+} mlc_low_pass_config;
+
+typedef struct {
   double position_kp_per_s[6];
   double velocity_kp[6];
   double velocity_ki[6];
@@ -194,6 +198,8 @@ MLC_API void mlc_estimator_destroy(mlc_estimator* estimator);
 
 // `plant` may be NULL: then the filter has no input model. With a plant, `predict` uses the input wrench.
 MLC_API mlc_motion_filter* mlc_kalman_filter_create(const mlc_kalman_config* config, double dt_s, const mlc_plant* plant);
+/* No pose smoothing: the estimate passes through, the velocity is the low-pass-filtered backward difference. */
+MLC_API mlc_motion_filter* mlc_low_pass_difference_filter_create(const mlc_low_pass_config* config, double dt_s);
 MLC_API int mlc_motion_filter_reset(mlc_motion_filter* filter, const double* initial_pose);
 // `input_wrench` (6 values) may be NULL (unknown input).
 MLC_API int mlc_motion_filter_predict(mlc_motion_filter* filter, const double* input_wrench, double* pose_out);
@@ -220,6 +226,8 @@ MLC_API int mlc_process_psd_for_bandwidth(const double* bandwidth_rad_s, const m
 MLC_API int mlc_kalman_config_for_controller(const mlc_kalman_config* config, double bandwidth_factor,
                                              const mlc_cascaded_pid_config* controller, const mlc_plant* plant,
                                              mlc_kalman_config* config_out);
+MLC_API int mlc_low_pass_config_for_controller(double bandwidth_factor, const mlc_cascaded_pid_config* controller,
+                                               const mlc_plant* plant, mlc_low_pass_config* config_out);
 
 /* Two-phase set-up as ControlLoop: create, then init with the stages. The loop does not own the stages:
  * keep their handles alive while the loop uses them. */

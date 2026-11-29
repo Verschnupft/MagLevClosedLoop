@@ -39,6 +39,7 @@ add_library(maglevcontrol STATIC
   src/estimation/neural.cpp
   src/filtering/kalman.cpp
   src/filtering/bandwidth.cpp
+  src/filtering/low_pass_difference.cpp
   src/control/cascaded_pid.cpp
   src/control/imc.cpp
   src/actuation/halbach_dq.cpp

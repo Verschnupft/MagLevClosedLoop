@@ -2,7 +2,7 @@
 (`cpp/include/maglevcontrol/parameters.hpp`, `configured_loop.hpp`).
 
 `parameter_text` writes the values that `factory.py` gives the C++ stages: the plant model, the final controller gains
-and Kalman Q (after IMC and the bandwidth rule), the actuation, the plausibility checks and the start pose.
+and Kalman Q or low-pass cutoff (after IMC and the bandwidth rule), the actuation, the plausibility checks and the start pose.
 `network_bytes` writes the CPU MLP of a checkpoint. Both describe the CPU stages only (no CUDA or TensorRT).
 """
 
@@ -12,7 +12,15 @@ from pathlib import Path
 import numpy as np
 
 from .config import ClosedLoopConfig
-from .native import _ACTIVATIONS, _DECODERS, _floats, cpu_network, imc_cascade_gains, kalman_config_for_controller
+from .native import (
+  _ACTIVATIONS,
+  _DECODERS,
+  _floats,
+  cpu_network,
+  imc_cascade_gains,
+  kalman_config_for_controller,
+  low_pass_cutoff_for_controller,
+)
 from .plant import plant_arrays
 
 NETWORK_MAGIC = b"MLCNET01"
@@ -32,13 +40,22 @@ def parameter_text(config: ClosedLoopConfig) -> str:
   plant = config.plant()
   arrays = plant_arrays(plant)
   controller = imc_cascade_gains(config.controller_tuning, plant)
-  kalman = config.neural.kalman if config.estimator == "neural" else config.gauss_newton.kalman
-  kalman = kalman_config_for_controller(kalman, controller, plant)
+  if config.motion_filter == "kalman":
+    kalman = config.neural.kalman if config.estimator == "neural" else config.gauss_newton.kalman
+    kalman = kalman_config_for_controller(kalman, controller, plant)
+    motion_filter = {f"kalman.{name}": getattr(kalman, name) for name in (
+      "process_psd", "measurement_std", "initial_rate_std", "initial_acceleration_std", "control_input",
+    )}
+  elif config.motion_filter == "low_pass":
+    motion_filter = {"low_pass.cutoff_rad_s": low_pass_cutoff_for_controller(config.low_pass, controller, plant)}
+  else:
+    raise ValueError(f"Unknown motion filter {config.motion_filter!r}")
   checks = config.plausibility
   margin = checks.xy_margin_mm
   width_mm, height_mm = (count * arrays.tile_size_m * 1000.0 for count in (arrays.grid_cols, arrays.grid_rows))
   values = {
     "estimator": config.estimator,
+    "motion_filter": config.motion_filter,
     "initial_pose_mmdeg": config.initial_pose_mmdeg,
     **{f"plant.{name}": getattr(arrays, name) for name in (
       "grid_rows", "grid_cols", "tile_size_m", "sensor_positions_m", "sensor_element_offsets_m", "coil_centers_m",
@@ -48,9 +65,7 @@ def parameter_text(config: ClosedLoopConfig) -> str:
     )},
     "gauss_newton.max_iterations": config.gauss_newton.max_iterations,
     "gauss_newton.step_tolerance": config.gauss_newton.step_tolerance,
-    **{f"kalman.{name}": getattr(kalman, name) for name in (
-      "process_psd", "measurement_std", "initial_rate_std", "initial_acceleration_std", "control_input",
-    )},
+    **motion_filter,
     **{f"controller.{name}": getattr(controller, name) for name in (
       "position_kp_per_s", "velocity_kp", "velocity_ki", "wrench_offset",
     )},
@@ -65,7 +80,7 @@ def parameter_text(config: ClosedLoopConfig) -> str:
   }
   lines = [
     "# MagLevClosedLoop parameters (written by maglevclosedloop.parameters). Units in the key names; pose mm and deg.",
-    "# estimator: gauss_newton, or neural (needs the network file).",
+    "# estimator: gauss_newton, or neural (needs the network file). motion_filter: kalman, or low_pass.",
   ]
   lines += [f"{key} = {value if isinstance(value, str) else _value(value)}" for key, value in values.items()]
   return "\n".join(lines) + "\n"

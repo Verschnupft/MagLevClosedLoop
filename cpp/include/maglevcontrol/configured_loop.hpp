@@ -7,14 +7,14 @@
 #include "maglevcontrol/actuation/halbach_dq.hpp"
 #include "maglevcontrol/control/cascaded_pid.hpp"
 #include "maglevcontrol/control_loop.hpp"
-#include "maglevcontrol/filtering/kalman.hpp"
 #include "maglevcontrol/parameters.hpp"
 
 namespace maglevcontrol {
 
 // Composition root for a hardware host: the CPU stages and the `ControlLoop`, built from a parameter file
-// (`estimator = gauss_newton` or `neural`) and, for the neural estimator, a network file. The coil-field
-// compensation comes from the host and must outlive this object. All allocation happens in `init`.
+// (`estimator = gauss_newton` or `neural`, `motion_filter = kalman` or `low_pass`) and, for the neural estimator, a
+// network file. The coil-field compensation comes from the host and must outlive this object. All allocation happens
+// in `init`.
 class ConfiguredLoop {
  public:
   Status init(std::string_view parameters, std::span<const unsigned char> network, CoilFieldCompensation& compensation);
@@ -29,12 +29,13 @@ class ConfiguredLoop {
 
  private:
   Status build_estimator(std::span<const unsigned char> network);
+  Status build_motion_filter();
 
   ParameterFile file_;
   PlantModel plant_;
   Pose initial_pose_mmdeg_{};
   std::unique_ptr<PoseEstimator> estimator_;
-  std::unique_ptr<LinearKalmanFilter> motion_filter_;
+  std::unique_ptr<MotionFilter> motion_filter_;
   std::unique_ptr<CascadedPidController> controller_;
   std::unique_ptr<HalbachDqActuation> actuation_;
   ControlLoop loop_;

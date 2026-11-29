@@ -3,8 +3,8 @@
 #include "maglevcontrol/config.hpp"
 #include "maglevcontrol/plant.hpp"
 
-// Process noise Q of the Kalman filter from the bandwidth of the velocity control loop.
-// The filter sits inside the control loop, so its phase lag must stay small at the loop bandwidth.
+// Motion-filter parameters from the bandwidth of the velocity control loop: Kalman process noise Q and the low-pass
+// cutoff. The filter sits inside the control loop, so its phase lag must stay small at the loop bandwidth.
 // Rule: filter bandwidth = factor x velocity-loop bandwidth, per axis.
 // Velocity-loop bandwidth (P part, rigid body): omega_c = kp / m (translation) or kp / I (rotation).
 // The steady-state Kalman filter with white noise of order n (3 for the CA model) and measurement variance r has
@@ -19,5 +19,8 @@ Axes process_psd_for_bandwidth(const Axes& bandwidth_rad_s, const KalmanConfig& 
 // `config` with Q set from the controller.
 KalmanConfig kalman_config_for_controller(const KalmanConfig& config, double bandwidth_factor,
                                           const CascadedPidConfig& controller, const PlantModel& plant);
+// Cutoff = factor x velocity-loop bandwidth, at most kMaxBandwidthFractionOfNyquist of the Nyquist frequency.
+LowPassConfig low_pass_config_for_controller(double bandwidth_factor, const CascadedPidConfig& controller,
+                                             const PlantModel& plant);
 
 }  // namespace maglevcontrol

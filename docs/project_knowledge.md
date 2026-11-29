@@ -42,6 +42,10 @@ time (about 50 ms per cycle).
   (2026-11-29). Motion limits belong to the setpoint generator (`TrapezoidalMotionProfile`), not to the controller.
 - **Kalman Q follows the controller bandwidth.** The open-loop Q of MagLevPoseEstimation lags too much in the loop
   (with the oracle and that Q the mover falls). E0: factor 5 best for x, y, tilt, yaw; factor 2 for z.
+- **Low-pass difference filter is back** (`motion_filter="low_pass"`) for estimators without a Kalman filter: the thesis
+  compares a smoothed pose with the raw estimate, and Gauss-Newton starting from the previous estimate instead of the
+  prediction. Its cutoff uses the same bandwidth factor rule as Kalman Q, so no separate tuning; the plain finite
+  difference stays removed (velocity noise about sigma_z / dt, about 60 mm/s for Gauss-Newton).
 - **B u in the Kalman prediction is an option, default off** (`KalmanConfig.control_input`). Nominally about equal; with
   current dynamics it prevents a z limit cycle (E2). It deviates from the thesis filter (u = 0) and must be stated
   there when used.

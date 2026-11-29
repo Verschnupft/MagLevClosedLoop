@@ -2,6 +2,8 @@
 
 #include "maglevcontrol/estimation/gauss_newton.hpp"
 #include "maglevcontrol/estimation/hall_field_model.hpp"
+#include "maglevcontrol/filtering/kalman.hpp"
+#include "maglevcontrol/filtering/low_pass_difference.hpp"
 
 namespace maglevcontrol {
 
@@ -30,26 +32,42 @@ Status ConfiguredLoop::build_estimator(std::span<const unsigned char> network) {
   return estimator_->status();
 }
 
+Status ConfiguredLoop::build_motion_filter() {
+  std::string_view kind;
+  if (const Status read_kind = file_.word("motion_filter", kind); !read_kind.ok()) return read_kind;
+  if (kind == "kalman") {
+    KalmanConfig kalman{};
+    int control_input = 0;
+    Status status = read(file_, kalman);
+    if (status.ok()) status = file_.integer("kalman.control_input", control_input);
+    if (!status.ok()) return status;
+    motion_filter_ = std::make_unique<LinearKalmanFilter>(kalman, plant_.dt_s, control_input != 0 ? &plant_ : nullptr);
+  } else if (kind == "low_pass") {
+    LowPassConfig low_pass{};
+    if (const Status read_low_pass = read(file_, low_pass); !read_low_pass.ok()) return read_low_pass;
+    motion_filter_ = std::make_unique<LowPassDifferenceFilter>(low_pass, plant_.dt_s);
+  } else {
+    return {StatusCode::kInvalidArgument, "motion_filter must be kalman or low_pass"};
+  }
+  return motion_filter_->status();
+}
+
 Status ConfiguredLoop::init(std::string_view parameters, std::span<const unsigned char> network,
                             CoilFieldCompensation& compensation) {
-  KalmanConfig kalman{};
   CascadedPidConfig controller{};
   HalbachActuationConfig actuation{};
   PlausibilityConfig plausibility{};
-  int control_input = 0;
   // One after the other: a step runs only when the steps before succeeded.
   Status status = file_.parse(parameters);
   if (status.ok()) status = read(file_, plant_);
   if (status.ok()) status = build_estimator(network);
-  if (status.ok()) status = read(file_, kalman);
-  if (status.ok()) status = file_.integer("kalman.control_input", control_input);
+  if (status.ok()) status = build_motion_filter();
   if (status.ok()) status = read(file_, controller);
   if (status.ok()) status = read(file_, actuation);
   if (status.ok()) status = read(file_, plausibility);
   if (status.ok()) status = file_.numbers("initial_pose_mmdeg", std::span<double>(initial_pose_mmdeg_));
   if (status.ok()) status = file_.all_used();
   if (!status.ok()) return status;
-  motion_filter_ = std::make_unique<LinearKalmanFilter>(kalman, plant_.dt_s, control_input != 0 ? &plant_ : nullptr);
   controller_ = std::make_unique<CascadedPidController>(controller, plant_.dt_s);
   actuation_ = std::make_unique<HalbachDqActuation>(plant_, actuation);
   return loop_.init(compensation, *estimator_, *motion_filter_, *controller_, *actuation_,

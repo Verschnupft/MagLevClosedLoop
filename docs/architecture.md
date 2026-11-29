@@ -24,7 +24,7 @@ cpp/                              C++ library maglevcontrol (C++20, no third-par
     compensation/                 passthrough
     estimation/                   gauss_newton, hall_field_model, cuboid_field, neural, oracle;
                                   GPU: cuda_gauss_newton, tensorrt_network
-    filtering/                    kalman, bandwidth (Q from the controller)
+    filtering/                    kalman, low_pass_difference, bandwidth (Q and cutoff from the controller)
     control/                      cascaded_pid, imc (gains from the plant and lambda)
     actuation/                    halbach_dq
     c_api.h                       C interface (used by the Python adapter)
@@ -62,7 +62,7 @@ the hardware the setpoint can come from outside.
 | Reference | `pose_mmdeg(time_s)` | `PiecewiseConstantReference` (steps, default); `TrapezoidalMotionProfile` (`move_to(target, time_s)`) | new |
 | Compensation | `compensate(hall, currents, out)` -> Status | `NoCoilFieldCompensation` (pass-through) | new |
 | Pose estimation | `estimate(hall, prior, initial, pose)` -> Status | `GaussNewtonPoseEstimator` (CPU), `CudaGaussNewtonPoseEstimator` (GPU), `NeuralPoseEstimator` with `MlpNetwork` (CPU) or `TensorRtNetwork` (GPU), `OracleEstimator` | MagLevPoseEstimation |
-| Motion filter | `predict(input_wrench)`, `update(pose or empty)` | `LinearKalmanFilter` (constant acceleration) | MagLevPoseEstimation (`kf_ca_const_*`) |
+| Motion filter | `predict(input_wrench)`, `update(pose or empty)` | `LinearKalmanFilter` (constant acceleration, default); `LowPassDifferenceFilter` (no pose smoothing) | MagLevPoseEstimation (`kf_ca_const_*`); new |
 | Control | `compute(pose, velocity, reference, achieved_wrench)` | `CascadedPidController` (P position loop, PI velocity loop), gains by IMC | MagLevWhiteBox |
 | Actuation | `compute(wrench, pose, command, achieved_wrench)` -> Status | `HalbachDqActuation` | MagLevWhiteBox (`ForceTransform`) |
 
@@ -78,6 +78,9 @@ the hardware the setpoint can come from outside.
   bandwidth = `bandwidth_factor` x velocity-loop bandwidth (kp / m), Q = r dt omega_f^6 (Butterworth poles at omega_f);
   `bandwidth_factor=None` uses `process_psd`. `control_input=True` (default False) adds the acceleration of the achieved
   wrench (B u) in the prediction.
+- **Low-pass difference filter** (`motion_filter="low_pass"`): the estimate passes through unchanged; velocity = backward
+  difference through a first-order low-pass, cutoff = `LowPassConfig.bandwidth_factor` x velocity-loop bandwidth (as the
+  Kalman rule). The prediction is the last estimate, so Gauss-Newton starts from the previous estimate.
 - **Controller tuning (`control/imc.hpp`):** velocity plant m dv/dt = F - c v. kp = m / lambda;
   Ti = min(m / c, `integral_time_to_lambda_ratio` lambda) (SIMC; infinity gives pure IMC), ki = kp / Ti; position gain
   1 / (`position_to_velocity_ratio` lambda); m g on Fz. No velocity or acceleration feed-forward.
@@ -115,7 +118,7 @@ them, then the estimate: stage status, finite, x/y/z range, tilt, innovation aga
 ## Hardware host
 
 `export.py` writes `parameters.txt` (`key = value`, the values `factory.py` gives the stages: plant, final controller
-gains and Kalman Q, actuation, plausibility, start pose) and `network.bin` (CPU MLP). The host reads both files into
+gains, Kalman Q or low-pass cutoff, actuation, plausibility, start pose) and `network.bin` (CPU MLP). The host reads both files into
 memory and calls `ConfiguredLoop::init(text, network, compensation)`; the compensation is the host's. Unknown or
 missing keys fail with the key name. The CPU stages only; the GPU stages are not part of the files.
 

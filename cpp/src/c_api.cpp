@@ -20,6 +20,7 @@
 #include "maglevcontrol/estimation/oracle.hpp"
 #include "maglevcontrol/filtering/bandwidth.hpp"
 #include "maglevcontrol/filtering/kalman.hpp"
+#include "maglevcontrol/filtering/low_pass_difference.hpp"
 #include "maglevcontrol/reference/piecewise_constant.hpp"
 #include "maglevcontrol/reference/trapezoidal_motion.hpp"
 #ifdef MAGLEVCONTROL_HAS_CUDA
@@ -404,6 +405,12 @@ mlc_motion_filter* mlc_kalman_filter_create(const mlc_kalman_config* config, dou
     return new mlc_motion_filter{make_stage<mc::LinearKalmanFilter>(to_kalman(require(config)), dt_s, model)};
   });
 }
+mlc_motion_filter* mlc_low_pass_difference_filter_create(const mlc_low_pass_config* config, double dt_s) {
+  return guarded_create<mlc_motion_filter>([&] {
+    const mc::LowPassConfig low_pass{to_array<6>(require(config).cutoff_rad_s)};
+    return new mlc_motion_filter{make_stage<mc::LowPassDifferenceFilter>(low_pass, dt_s)};
+  });
+}
 int mlc_motion_filter_reset(mlc_motion_filter* filter, const double* initial_pose) {
   return guarded([&] { require(filter).stage->reset(to_array<6>(initial_pose)); });
 }
@@ -493,6 +500,14 @@ int mlc_kalman_config_for_controller(const mlc_kalman_config* config, double ban
     const mc::KalmanConfig result = mc::kalman_config_for_controller(to_kalman(require(config)), bandwidth_factor,
                                                                      to_pid(require(controller)), require(plant).model);
     require(config_out) = from_kalman(result);
+  });
+}
+int mlc_low_pass_config_for_controller(double bandwidth_factor, const mlc_cascaded_pid_config* controller,
+                                       const mlc_plant* plant, mlc_low_pass_config* config_out) {
+  return guarded([&] {
+    const mc::LowPassConfig result =
+        mc::low_pass_config_for_controller(bandwidth_factor, to_pid(require(controller)), require(plant).model);
+    copy_out(result.cutoff_rad_s, require(config_out).cutoff_rad_s);
   });
 }
 

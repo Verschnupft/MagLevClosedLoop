@@ -15,6 +15,11 @@ struct KalmanConfig {
   Axes initial_acceleration_std{};
 };
 
+// Cutoff per axis of `LowPassDifferenceFilter`, in rad/s.
+struct LowPassConfig {
+  Axes cutoff_rad_s{};
+};
+
 struct GaussNewtonConfig {
   int max_iterations = 1;
   double step_tolerance = 0.0;  // norm of the pose update in m and rad

@@ -41,10 +41,11 @@ class ParameterFile {
   std::string error_;
 };
 
-// Readers of the stage configs (keys `plant.*`, `kalman.*`, `gauss_newton.*`, `controller.*`, `actuation.*`,
-// `plausibility.*`; the key names are the struct field names).
+// Readers of the stage configs (keys `plant.*`, `kalman.*`, `low_pass.*`, `gauss_newton.*`, `controller.*`,
+// `actuation.*`, `plausibility.*`; the key names are the struct field names).
 Status read(ParameterFile& file, PlantModel& plant);
 Status read(ParameterFile& file, KalmanConfig& config);
+Status read(ParameterFile& file, LowPassConfig& config);
 Status read(ParameterFile& file, GaussNewtonConfig& config);
 Status read(ParameterFile& file, CascadedPidConfig& config);
 Status read(ParameterFile& file, HalbachActuationConfig& config);

@@ -26,6 +26,7 @@ from .config import (
   HalbachActuationConfig,
   ImcTuningConfig,
   KalmanConfig,
+  LowPassConfig,
   MotionProfileConfig,
   PlausibilityConfig,
 )
@@ -60,6 +61,10 @@ class _KalmanConfig(ctypes.Structure):
     ("process_psd", _Axes), ("measurement_std", _Axes),
     ("initial_rate_std", _Axes), ("initial_acceleration_std", _Axes),
   ]
+
+
+class _LowPassConfig(ctypes.Structure):
+  _fields_ = [("cutoff_rad_s", _Axes)]
 
 
 class _CascadedPidConfig(ctypes.Structure):
@@ -154,6 +159,7 @@ _SIGNATURES = {
   "mlc_oracle_estimator_set_pose": (ctypes.c_int, [_P, _double_p]),
   "mlc_estimator_estimate": (ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p]),
   "mlc_kalman_filter_create": (_P, [ctypes.POINTER(_KalmanConfig), ctypes.c_double, _P]),
+  "mlc_low_pass_difference_filter_create": (_P, [ctypes.POINTER(_LowPassConfig), ctypes.c_double]),
   "mlc_motion_filter_reset": (ctypes.c_int, [_P, _double_p]),
   "mlc_motion_filter_predict": (ctypes.c_int, [_P, _double_p, _double_p]),
   "mlc_motion_filter_update": (ctypes.c_int, [_P, _double_p, _double_p, _double_p]),
@@ -166,6 +172,9 @@ _SIGNATURES = {
   "mlc_process_psd_for_bandwidth": (ctypes.c_int, [_double_p, ctypes.POINTER(_KalmanConfig), ctypes.c_double, _double_p]),
   "mlc_kalman_config_for_controller": (
     ctypes.c_int, [ctypes.POINTER(_KalmanConfig), ctypes.c_double, ctypes.POINTER(_CascadedPidConfig), _P, ctypes.POINTER(_KalmanConfig)],
+  ),
+  "mlc_low_pass_config_for_controller": (
+    ctypes.c_int, [ctypes.c_double, ctypes.POINTER(_CascadedPidConfig), _P, ctypes.POINTER(_LowPassConfig)],
   ),
   "mlc_control_loop_create": (_P, []),
   "mlc_control_loop_init": (
@@ -573,6 +582,15 @@ class LinearKalmanFilter(_MotionFilter):
     ))
 
 
+class LowPassDifferenceFilter(_MotionFilter):
+  """No pose smoothing: the estimate passes through, the velocity is the low-pass-filtered backward difference, and
+  `predict` returns the last estimate. `low_pass_cutoff_for_controller` gives the cutoff per axis in rad/s.
+  """
+
+  def __init__(self, cutoff_rad_s, dt_s: float) -> None:
+    super().__init__(library().mlc_low_pass_difference_filter_create(ctypes.byref(_LowPassConfig(_axes(cutoff_rad_s))), dt_s))
+
+
 def _pid_struct(config: CascadedPidConfig) -> _CascadedPidConfig:
   return _CascadedPidConfig(
     _axes(config.position_kp_per_s), _axes(config.velocity_kp), _axes(config.velocity_ki), _axes(config.wrench_offset),
@@ -651,6 +669,15 @@ def kalman_config_for_controller(config: KalmanConfig, controller: CascadedPidCo
     model._handle, ctypes.byref(out),
   ))
   return dataclasses.replace(config, process_psd=tuple(out.process_psd))
+
+
+def low_pass_cutoff_for_controller(config: LowPassConfig, controller: CascadedPidConfig, plant: SimConfig) -> tuple[float, ...]:
+  """Cutoff per axis in rad/s: `bandwidth_factor` x velocity-loop bandwidth."""
+  out, model = _LowPassConfig(), PlantModel(plant)
+  _check(library().mlc_low_pass_config_for_controller(
+    config.bandwidth_factor, ctypes.byref(_pid_struct(controller)), model._handle, ctypes.byref(out),
+  ))
+  return tuple(out.cutoff_rad_s)
 
 
 def plausibility_struct(config: PlausibilityConfig, array_size_mm) -> _PlausibilityConfig:

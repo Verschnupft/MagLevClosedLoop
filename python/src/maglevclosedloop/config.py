@@ -37,6 +37,17 @@ class KalmanConfig:
 
 
 @dataclass(frozen=True)
+class LowPassConfig:
+  """Motion filter without pose smoothing (C++ `LowPassDifferenceFilter`): the estimate passes through, the velocity is
+  the low-pass-filtered backward difference, and the estimator starts from the previous estimate (no motion model).
+
+  Cutoff per axis = `bandwidth_factor` x velocity-loop bandwidth (cpp/src/filtering/bandwidth.cpp), as for the Kalman Q.
+  """
+
+  bandwidth_factor: float = 5.0
+
+
+@dataclass(frozen=True)
 class GaussNewtonConfig:
   max_iterations: int = 1  # 1: one first-order step per cycle, as cpp_parallel_taylor_1 in MagLevPoseEstimation
   step_tolerance: float = 1e-10  # norm of the pose update in m and rad; ends the iteration early
@@ -138,6 +149,7 @@ class ClosedLoopConfig:
   motion_profile: MotionProfileConfig | None = None
   duration_s: float = 0.1
   estimator: str = "gauss_newton"  # "gauss_newton", "neural", or "oracle" (simulator ground truth)
+  motion_filter: str = "kalman"  # "kalman" (smoothed pose) or "low_pass" (estimate unchanged, see LowPassConfig)
   sensor_noise_std_counts: float = 4.0
   coil_field_in_hall: bool = False  # False: Hall data hold only the mover field (forces are unchanged)
   device: str | None = None  # simulator device; None picks CUDA when available
@@ -145,6 +157,7 @@ class ClosedLoopConfig:
 
   gauss_newton: GaussNewtonConfig = field(default_factory=GaussNewtonConfig)
   neural: NeuralConfig = field(default_factory=NeuralConfig)
+  low_pass: LowPassConfig = field(default_factory=LowPassConfig)
   controller_tuning: ImcTuningConfig = field(default_factory=ImcTuningConfig)
   actuation: HalbachActuationConfig = field(default_factory=HalbachActuationConfig)
   plausibility: PlausibilityConfig = field(default_factory=PlausibilityConfig)

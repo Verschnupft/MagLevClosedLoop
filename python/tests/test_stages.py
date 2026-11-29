@@ -10,6 +10,7 @@ from maglevclosedloop.config import (
   ClosedLoopConfig,
   ImcTuningConfig,
   KalmanConfig,
+  LowPassConfig,
   MotionProfileConfig,
   PlausibilityConfig,
 )
@@ -22,6 +23,7 @@ from maglevclosedloop.native import (
   GaussNewtonPoseEstimator,
   HalbachDqActuation,
   LinearKalmanFilter,
+  LowPassDifferenceFilter,
   NeuralPoseEstimator,
   NoCoilFieldCompensation,
   PiecewiseConstantReference,
@@ -29,6 +31,7 @@ from maglevclosedloop.native import (
   cuda_available,
   imc_cascade_gains,
   kalman_config_for_controller,
+  low_pass_cutoff_for_controller,
   process_psd_for_bandwidth,
 )
 from maglevclosedloop.parameters import network_bytes, parameter_text
@@ -49,6 +52,46 @@ def test_kalman_filter_tracks_a_constant_velocity_ramp():
     pose, estimated_velocity = motion_filter.update(start + velocity * k * dt)
   assert torch.allclose(estimated_velocity, velocity, rtol=1e-3)
   assert torch.allclose(pose, start + velocity * steps * dt, atol=1e-4)
+
+
+def test_low_pass_filter_keeps_the_pose_and_differentiates_a_ramp():
+  dt = 250e-6
+  velocity = torch.tensor([10.0, -5.0, 1.0, 0.5, -0.5, 20.0], dtype=torch.float64)
+  start = torch.tensor(HOVER, dtype=torch.float64)
+  motion_filter = LowPassDifferenceFilter((1000.0,) * 6, dt)
+  motion_filter.reset(start)
+  last = start
+  for k in range(1, 401):  # 0.1 s = 100 time constants
+    assert torch.equal(motion_filter.predict(), last)  # no motion model: the last estimate
+    if k == 300:
+      assert torch.equal(motion_filter.update(None)[0], last)  # rejected: the next difference spans two cycles
+      continue
+    last = start + velocity * k * dt
+    pose, estimated_velocity = motion_filter.update(last)
+    assert torch.equal(pose, last)  # no smoothing
+  assert torch.allclose(estimated_velocity, velocity, rtol=1e-9)
+  motion_filter.reset(start)
+  motion_filter.update(start)
+  pose, _ = motion_filter.update(torch.tensor((120.0, 120.0, 4.0, 0.0, 0.0, 90.0), dtype=torch.float64))
+  assert abs(pose[5]) < 1e-9  # same mover on the other 90-degree yaw branch
+
+
+def test_low_pass_cutoff_follows_the_controller_and_sets_the_bandwidth():
+  config = ClosedLoopConfig()
+  plant = config.plant()
+  controller = imc_cascade_gains(config.controller_tuning, plant)
+  cutoff = torch.tensor(low_pass_cutoff_for_controller(LowPassConfig(bandwidth_factor=5.0), controller, plant))
+  assert torch.allclose(cutoff[:3], 5.0 * torch.tensor(controller.velocity_kp[:3]) * 1000.0 / plant.mover_mass)
+  dt, omega = plant.dt, cutoff[0].item()
+  motion_filter = LowPassDifferenceFilter(cutoff, dt)
+  motion_filter.reset(torch.zeros(6))
+  steps = round(20 * 2 * math.pi / omega / dt)
+  velocities = []
+  for k in range(steps):
+    motion_filter.predict()
+    velocities.append(motion_filter.update(torch.full((6,), math.sin(omega * k * dt) / omega))[1][0])
+  # Unit velocity amplitude through a first-order low-pass at its cutoff: 1 / sqrt(2).
+  assert abs(torch.stack(velocities[steps // 2:]).abs().max() - 0.5**0.5) < 0.02
 
 
 def test_actuation_lift_only_uses_d_current_under_the_arrays():
@@ -333,9 +376,11 @@ def test_control_loop_rejects_an_estimate_far_from_the_prediction():
   assert (cycle.status, cycle.rejection, cycle.rejected_cycles) == ("ok", "innovation", 1)
 
 
-@pytest.mark.parametrize("estimator", ["gauss_newton", "neural"])
-def test_configured_loop_matches_the_python_wiring(estimator):
-  config = ClosedLoopConfig(estimator=estimator)
+@pytest.mark.parametrize(
+  ("estimator", "motion_filter"), [("gauss_newton", "kalman"), ("neural", "kalman"), ("gauss_newton", "low_pass")],
+)
+def test_configured_loop_matches_the_python_wiring(estimator, motion_filter):
+  config = ClosedLoopConfig(estimator=estimator, motion_filter=motion_filter)
   stages = build_closed_loop(config)
   wired = ControlLoop()
   wired.init(stages.compensation, stages.estimator, stages.motion_filter, stages.controller, stages.actuation,

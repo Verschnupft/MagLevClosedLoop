@@ -37,4 +37,13 @@ KalmanConfig kalman_config_for_controller(const KalmanConfig& config, double ban
   return result;
 }
 
+LowPassConfig low_pass_config_for_controller(double bandwidth_factor, const CascadedPidConfig& controller,
+                                             const PlantModel& plant) {
+  const Axes bandwidth = velocity_loop_bandwidth_rad_s(controller, plant);
+  const double max_bandwidth = kMaxBandwidthFractionOfNyquist * std::numbers::pi / plant.dt_s;
+  LowPassConfig config{};
+  for (std::size_t i = 0; i < 6; ++i) config.cutoff_rad_s[i] = std::min(bandwidth_factor * bandwidth[i], max_bandwidth);
+  return config;
+}
+
 }  // namespace maglevcontrol
