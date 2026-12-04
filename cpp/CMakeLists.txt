@@ -32,11 +32,13 @@ add_library(maglevcontrol STATIC
   src/parameters.cpp
   src/configured_loop.cpp
   src/reference/piecewise_constant.cpp
+  src/reference/scheduled_motion.cpp
   src/reference/trapezoidal_motion.cpp
   src/compensation/passthrough.cpp
   src/estimation/hall_field_model.cpp
   src/estimation/gauss_newton.cpp
   src/estimation/neural.cpp
+  src/estimation/initial_pose.cpp
   src/filtering/kalman.cpp
   src/filtering/bandwidth.cpp
   src/filtering/low_pass_difference.cpp

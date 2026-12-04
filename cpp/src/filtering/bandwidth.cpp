@@ -28,21 +28,21 @@ Axes process_psd_for_bandwidth(const Axes& bandwidth_rad_s, const KalmanConfig& 
   return psd;
 }
 
-KalmanConfig kalman_config_for_controller(const KalmanConfig& config, double bandwidth_factor,
+KalmanConfig kalman_config_for_controller(const KalmanConfig& config, const Axes& bandwidth_factor,
                                           const CascadedPidConfig& controller, const PlantModel& plant) {
   Axes bandwidth = velocity_loop_bandwidth_rad_s(controller, plant);
-  for (double& value : bandwidth) value *= bandwidth_factor;
+  for (std::size_t i = 0; i < 6; ++i) bandwidth[i] *= bandwidth_factor[i];
   KalmanConfig result = config;
   result.process_psd = process_psd_for_bandwidth(bandwidth, config, plant.dt_s);
   return result;
 }
 
-LowPassConfig low_pass_config_for_controller(double bandwidth_factor, const CascadedPidConfig& controller,
+LowPassConfig low_pass_config_for_controller(const Axes& bandwidth_factor, const CascadedPidConfig& controller,
                                              const PlantModel& plant) {
   const Axes bandwidth = velocity_loop_bandwidth_rad_s(controller, plant);
   const double max_bandwidth = kMaxBandwidthFractionOfNyquist * std::numbers::pi / plant.dt_s;
   LowPassConfig config{};
-  for (std::size_t i = 0; i < 6; ++i) config.cutoff_rad_s[i] = std::min(bandwidth_factor * bandwidth[i], max_bandwidth);
+  for (std::size_t i = 0; i < 6; ++i) config.cutoff_rad_s[i] = std::min(bandwidth_factor[i] * bandwidth[i], max_bandwidth);
   return config;
 }
 

@@ -15,7 +15,7 @@ CONFIG = ClosedLoopConfig(
   ),
   duration_s=0.1,
   motion_profile=None,  # MotionProfileConfig(): the schedule poses become targets of a trapezoidal profile (v, a, d limits)
-  estimator="gauss_newton",  # or "neural" (checkpoint in NeuralConfig), or "oracle": simulator ground truth
+  estimator="kf_gauss_newton_offsets",  # a key of config.ESTIMATORS (docs/estimators.md)
   coil_field_in_hall=False,  # True: Hall data also contain the stator coil field (needs a coil-field compensation)
 )
 

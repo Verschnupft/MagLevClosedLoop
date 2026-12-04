@@ -141,6 +141,7 @@ _SIGNATURES = {
   "mlc_plant_create": (_P, [ctypes.POINTER(_PlantConfig)]),
   "mlc_piecewise_constant_reference_create": (_P, [ctypes.c_int, _double_p, _double_p]),
   "mlc_trapezoidal_motion_profile_create": (_P, [ctypes.POINTER(_MotionLimits), _double_p]),
+  "mlc_scheduled_motion_profile_create": (_P, [ctypes.POINTER(_MotionLimits), _double_p, ctypes.c_int, _double_p, _double_p]),
   "mlc_motion_profile_move_to": (ctypes.c_int, [_P, _double_p, ctypes.c_double]),
   "mlc_motion_profile_done": (ctypes.c_int, [_P, ctypes.c_double, ctypes.POINTER(ctypes.c_int)]),
   "mlc_reference_pose": (ctypes.c_int, [_P, ctypes.c_double, _double_p]),
@@ -171,10 +172,10 @@ _SIGNATURES = {
   "mlc_imc_cascade_gains": (ctypes.c_int, [ctypes.POINTER(_ImcTuningConfig), _P, ctypes.POINTER(_CascadedPidConfig)]),
   "mlc_process_psd_for_bandwidth": (ctypes.c_int, [_double_p, ctypes.POINTER(_KalmanConfig), ctypes.c_double, _double_p]),
   "mlc_kalman_config_for_controller": (
-    ctypes.c_int, [ctypes.POINTER(_KalmanConfig), ctypes.c_double, ctypes.POINTER(_CascadedPidConfig), _P, ctypes.POINTER(_KalmanConfig)],
+    ctypes.c_int, [ctypes.POINTER(_KalmanConfig), _double_p, ctypes.POINTER(_CascadedPidConfig), _P, ctypes.POINTER(_KalmanConfig)],
   ),
   "mlc_low_pass_config_for_controller": (
-    ctypes.c_int, [ctypes.c_double, ctypes.POINTER(_CascadedPidConfig), _P, ctypes.POINTER(_LowPassConfig)],
+    ctypes.c_int, [_double_p, ctypes.POINTER(_CascadedPidConfig), _P, ctypes.POINTER(_LowPassConfig)],
   ),
   "mlc_control_loop_create": (_P, []),
   "mlc_control_loop_init": (
@@ -184,8 +185,12 @@ _SIGNATURES = {
   "mlc_control_loop_step": (
     ctypes.c_int, [_P, ctypes.c_int, _double_p, _double_p, _double_p, _double_p, _double_p, ctypes.POINTER(ctypes.c_int)],
   ),
-  "mlc_configured_loop_create": (_P, [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, _P]),
+  "mlc_configured_initial_pose_create": (_P, [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]),
+  "mlc_configured_initial_pose_add": (ctypes.c_int, [_P, _double_p, ctypes.POINTER(ctypes.c_int)]),
+  "mlc_configured_initial_pose_pose": (ctypes.c_int, [_P, _double_p]),
+  "mlc_configured_loop_create": (_P, [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, _P, _double_p]),
   "mlc_configured_loop_tile_count": (ctypes.c_int, [_P, ctypes.POINTER(ctypes.c_int)]),
+  "mlc_configured_loop_reference_pose": (ctypes.c_int, [_P, ctypes.c_double, _double_p]),
   "mlc_configured_loop_reset": (ctypes.c_int, [_P]),
   "mlc_configured_loop_step": (
     ctypes.c_int, [_P, _double_p, _double_p, _double_p, _double_p, _double_p, ctypes.POINTER(ctypes.c_int)],
@@ -193,7 +198,7 @@ _SIGNATURES = {
 }
 _DESTROY = (
   "plant", "reference", "compensation", "estimator", "motion_filter", "controller", "actuation", "control_loop",
-  "configured_loop",
+  "configured_loop", "configured_initial_pose",
 )
 
 
@@ -347,15 +352,18 @@ class PiecewiseConstantReference(_Reference):
     super().__init__(library().mlc_piecewise_constant_reference_create(len(schedule), _ptr(times), _ptr(poses)))
 
 
+def _motion_limits(config: MotionProfileConfig) -> _MotionLimits:
+  return _MotionLimits(
+    _axes(config.max_velocity_mmdeg_per_s), _axes(config.acceleration_mmdeg_per_s2), _axes(config.deceleration_mmdeg_per_s2),
+  )
+
+
 class TrapezoidalMotionProfile(_Reference):
   """Point-to-point setpoints as PLCopen MC_MoveAbsolute per axis: `move_to` starts a trapezoidal move to a target."""
 
   def __init__(self, config: MotionProfileConfig, initial_pose_mmdeg) -> None:
-    limits = _MotionLimits(
-      _axes(config.max_velocity_mmdeg_per_s), _axes(config.acceleration_mmdeg_per_s2), _axes(config.deceleration_mmdeg_per_s2),
-    )
     super().__init__(library().mlc_trapezoidal_motion_profile_create(
-      ctypes.byref(limits), _ptr(_doubles(initial_pose_mmdeg, 6)),
+      ctypes.byref(_motion_limits(config)), _ptr(_doubles(initial_pose_mmdeg, 6)),
     ))
 
   def move_to(self, target_mmdeg, time_s: float) -> None:
@@ -367,6 +375,17 @@ class TrapezoidalMotionProfile(_Reference):
     done = ctypes.c_int()
     _check(library().mlc_motion_profile_done(self._handle, time_s, ctypes.byref(done)))
     return bool(done.value)
+
+
+class ScheduledMotionProfile(_Reference):
+  """A fixed sequence of `(start_time_s, target)` moves of a trapezoidal profile, e.g. lift and landing."""
+
+  def __init__(self, config: MotionProfileConfig, initial_pose_mmdeg, targets) -> None:
+    times = _doubles([time_s for time_s, _ in targets])
+    poses = _doubles([pose for _, pose in targets], 6 * len(targets))
+    super().__init__(library().mlc_scheduled_motion_profile_create(
+      ctypes.byref(_motion_limits(config)), _ptr(_doubles(initial_pose_mmdeg, 6)), len(targets), _ptr(times), _ptr(poses),
+    ))
 
 
 class NoCoilFieldCompensation(_Handle):
@@ -563,6 +582,8 @@ class _MotionFilter(_Handle):
 
 
 def _kalman_struct(config: KalmanConfig) -> _KalmanConfig:
+  if config.process_psd is None or config.measurement_std is None:
+    raise ValueError("KalmanConfig needs process_psd and measurement_std: use ClosedLoopConfig.kalman() or with_fit")
   return _KalmanConfig(
     _axes(config.process_psd), _axes(config.measurement_std),
     _axes(config.initial_rate_std), _axes(config.initial_acceleration_std),
@@ -665,7 +686,7 @@ def kalman_config_for_controller(config: KalmanConfig, controller: CascadedPidCo
     return config
   out, model = _KalmanConfig(), PlantModel(plant)
   _check(library().mlc_kalman_config_for_controller(
-    ctypes.byref(_kalman_struct(config)), config.bandwidth_factor, ctypes.byref(_pid_struct(controller)),
+    ctypes.byref(_kalman_struct(config)), _ptr(_doubles(config.bandwidth_factor, 6)), ctypes.byref(_pid_struct(controller)),
     model._handle, ctypes.byref(out),
   ))
   return dataclasses.replace(config, process_psd=tuple(out.process_psd))
@@ -675,7 +696,7 @@ def low_pass_cutoff_for_controller(config: LowPassConfig, controller: CascadedPi
   """Cutoff per axis in rad/s: `bandwidth_factor` x velocity-loop bandwidth."""
   out, model = _LowPassConfig(), PlantModel(plant)
   _check(library().mlc_low_pass_config_for_controller(
-    config.bandwidth_factor, ctypes.byref(_pid_struct(controller)), model._handle, ctypes.byref(out),
+    _ptr(_doubles(config.bandwidth_factor, 6)), ctypes.byref(_pid_struct(controller)), model._handle, ctypes.byref(out),
   ))
   return tuple(out.cutoff_rad_s)
 
@@ -741,23 +762,52 @@ class ControlLoop(_Handle):
     )
 
 
+class ConfiguredInitialPose(_Handle):
+  """The C++ `ConfiguredInitialPose`: the start pose from Hall frames (log MLP of the network file, no prior)."""
+
+  _kind = "configured_initial_pose"
+
+  def __init__(self, parameters: str, network: bytes) -> None:
+    text = parameters.encode()
+    super().__init__(library().mlc_configured_initial_pose_create(text, len(text), network, len(network)))
+
+  def add(self, hall_counts) -> bool:
+    """Adds one frame `(tile_count, 50, 3)`; True once enough frames are in."""
+    hall, done = _doubles(hall_counts), ctypes.c_int()
+    _check(library().mlc_configured_initial_pose_add(self._handle, _ptr(hall), ctypes.byref(done)))
+    return bool(done.value)
+
+  def pose_mmdeg(self) -> torch.Tensor:
+    pose = _out(6)
+    _check(library().mlc_configured_initial_pose_pose(self._handle, _ptr(pose)))
+    return pose
+
+
 class ConfiguredLoop(_Handle):
   """The C++ `ConfiguredLoop`: the CPU loop built from the files a hardware host loads (`maglevclosedloop.parameters`).
 
-  `network`: the bytes of the network file (only for `estimator = neural`). `step` as `ControlLoop.step`.
+  `network`: the bytes of the network file (only for `estimator = neural`). `initial_pose_mmdeg`: the start pose of
+  the host (e.g. from `ConfiguredInitialPose`). `step` as `ControlLoop.step`.
   """
 
   _kind = "configured_loop"
 
-  def __init__(self, parameters: str, network: bytes | None, compensation) -> None:
+  def __init__(self, parameters: str, network: bytes | None, compensation, initial_pose_mmdeg) -> None:
     text = parameters.encode()
     super().__init__(library().mlc_configured_loop_create(
       text, len(text), network, 0 if network is None else len(network), compensation._handle,
+      _ptr(_doubles(initial_pose_mmdeg, 6)),
     ))
     self._compensation = compensation  # the loop does not own it
     count = ctypes.c_int()
     _check(library().mlc_configured_loop_tile_count(self._handle, ctypes.byref(count)))
     self.tile_count = count.value
+
+  def reference_pose(self, time_s: float) -> torch.Tensor:
+    """Setpoint of the motion sequence of the parameter file."""
+    pose = _out(6)
+    _check(library().mlc_configured_loop_reference_pose(self._handle, time_s, _ptr(pose)))
+    return pose
 
   def reset(self) -> None:
     _check(library().mlc_configured_loop_reset(self._handle))

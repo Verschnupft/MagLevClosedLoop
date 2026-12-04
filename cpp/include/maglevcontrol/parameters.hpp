@@ -42,7 +42,7 @@ class ParameterFile {
 };
 
 // Readers of the stage configs (keys `plant.*`, `kalman.*`, `low_pass.*`, `gauss_newton.*`, `controller.*`,
-// `actuation.*`, `plausibility.*`; the key names are the struct field names).
+// `actuation.*`, `plausibility.*`; the key names are the struct field names; `motion.*` as `MotionProfileConfig`).
 Status read(ParameterFile& file, PlantModel& plant);
 Status read(ParameterFile& file, KalmanConfig& config);
 Status read(ParameterFile& file, LowPassConfig& config);
@@ -50,6 +50,7 @@ Status read(ParameterFile& file, GaussNewtonConfig& config);
 Status read(ParameterFile& file, CascadedPidConfig& config);
 Status read(ParameterFile& file, HalbachActuationConfig& config);
 Status read(ParameterFile& file, PlausibilityConfig& config);
+Status read(ParameterFile& file, MotionLimits& limits);
 
 // CPU network of `NeuralPoseEstimator` as written by the adapter: little-endian binary, magic "MLCNET01", then
 // uint32 layer count and per layer uint32 in_dim, out_dim, activation (`Activation` order), float32 weights

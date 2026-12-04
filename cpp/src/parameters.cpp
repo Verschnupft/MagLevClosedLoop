@@ -256,6 +256,13 @@ Status read(ParameterFile& file, PlausibilityConfig& config) {
       .status;
 }
 
+Status read(ParameterFile& file, MotionLimits& limits) {
+  return Reader{file}("motion.max_velocity_mmdeg_per_s", limits.max_velocity)(
+             "motion.acceleration_mmdeg_per_s2", limits.acceleration)(
+             "motion.deceleration_mmdeg_per_s2", limits.deceleration)
+      .status;
+}
+
 Status read_network(std::span<const unsigned char> bytes, NetworkFile& network) {
   static_assert(std::endian::native == std::endian::little, "the network file is little-endian");
   const Status truncated{StatusCode::kInvalidArgument, "network file is truncated or malformed"};

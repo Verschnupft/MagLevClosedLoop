@@ -28,6 +28,7 @@ typedef struct mlc_controller mlc_controller;
 typedef struct mlc_actuation mlc_actuation;
 typedef struct mlc_control_loop mlc_control_loop;
 typedef struct mlc_configured_loop mlc_configured_loop;
+typedef struct mlc_configured_initial_pose mlc_configured_initial_pose;
 
 /* maglevcontrol::StatusCode and maglevcontrol::Rejection. */
 enum {
@@ -163,6 +164,9 @@ MLC_API void mlc_plant_destroy(mlc_plant* plant);
 
 MLC_API mlc_reference* mlc_piecewise_constant_reference_create(int count, const double* times_s, const double* poses);
 MLC_API mlc_reference* mlc_trapezoidal_motion_profile_create(const mlc_motion_limits* limits, const double* initial_pose);
+/* `count` targets: times_s[i] starts a move to poses[6 i .. 6 i + 5] (maglevcontrol::ScheduledMotionProfile). */
+MLC_API mlc_reference* mlc_scheduled_motion_profile_create(const mlc_motion_limits* limits, const double* initial_pose,
+                                                           int count, const double* times_s, const double* poses);
 MLC_API int mlc_motion_profile_move_to(mlc_reference* reference, const double* target, double time_s);
 MLC_API int mlc_motion_profile_done(const mlc_reference* reference, double time_s, int* done_out);
 MLC_API int mlc_reference_pose(const mlc_reference* reference, double time_s, double* pose_out);
@@ -223,10 +227,10 @@ MLC_API int mlc_imc_cascade_gains(const mlc_imc_tuning_config* tuning, const mlc
                                   mlc_cascaded_pid_config* gains_out);
 MLC_API int mlc_process_psd_for_bandwidth(const double* bandwidth_rad_s, const mlc_kalman_config* config, double dt_s,
                                           double* psd_out);
-MLC_API int mlc_kalman_config_for_controller(const mlc_kalman_config* config, double bandwidth_factor,
+MLC_API int mlc_kalman_config_for_controller(const mlc_kalman_config* config, const double* bandwidth_factor,
                                              const mlc_cascaded_pid_config* controller, const mlc_plant* plant,
                                              mlc_kalman_config* config_out);
-MLC_API int mlc_low_pass_config_for_controller(double bandwidth_factor, const mlc_cascaded_pid_config* controller,
+MLC_API int mlc_low_pass_config_for_controller(const double* bandwidth_factor, const mlc_cascaded_pid_config* controller,
                                                const mlc_plant* plant, mlc_low_pass_config* config_out);
 
 /* Two-phase set-up as ControlLoop: create, then init with the stages. The loop does not own the stages:
@@ -245,13 +249,26 @@ MLC_API int mlc_control_loop_step(mlc_control_loop* loop, int tile_count, const 
                                   double* cycle_out, int* state_out);
 MLC_API void mlc_control_loop_destroy(mlc_control_loop* loop);
 
+/* Start pose from a parameter text and the network file (maglevcontrol::ConfiguredInitialPose): `add` one Hall
+ * frame per call until `done_out` is 1, then `pose`. */
+MLC_API mlc_configured_initial_pose* mlc_configured_initial_pose_create(const char* parameters, size_t parameters_size,
+                                                                        const unsigned char* network,
+                                                                        size_t network_size);
+MLC_API int mlc_configured_initial_pose_add(mlc_configured_initial_pose* initial, const double* hall_counts,
+                                            int* done_out);
+MLC_API int mlc_configured_initial_pose_pose(const mlc_configured_initial_pose* initial, double* pose_out);
+MLC_API void mlc_configured_initial_pose_destroy(mlc_configured_initial_pose* initial);
+
 /* The CPU loop built from a parameter text and, for `estimator = neural`, a network file (maglevcontrol::ConfiguredLoop).
- * `network` may be NULL for Gauss-Newton. The compensation stays owned by the caller and must outlive the loop. */
+ * `network` may be NULL for Gauss-Newton. The compensation stays owned by the caller and must outlive the loop.
+ * `initial_pose`: the start pose of the host (e.g. from mlc_configured_initial_pose). */
 MLC_API mlc_configured_loop* mlc_configured_loop_create(const char* parameters, size_t parameters_size,
                                                         const unsigned char* network, size_t network_size,
-                                                        mlc_compensation* compensation);
+                                                        mlc_compensation* compensation, const double* initial_pose);
 MLC_API int mlc_configured_loop_tile_count(const mlc_configured_loop* loop, int* tile_count_out);
-/* Back to the start pose of the parameter file. */
+/* Setpoint of the motion sequence of the parameter file at `time_s`. */
+MLC_API int mlc_configured_loop_reference_pose(const mlc_configured_loop* loop, double time_s, double* pose_out);
+/* Back to the start pose of mlc_configured_loop_create. */
 MLC_API int mlc_configured_loop_reset(mlc_configured_loop* loop);
 /* As mlc_control_loop_step. */
 MLC_API int mlc_configured_loop_step(mlc_configured_loop* loop, const double* hall_counts,

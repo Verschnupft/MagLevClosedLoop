@@ -17,10 +17,10 @@ inline constexpr double kMaxBandwidthFractionOfNyquist = 0.25;  // keeps omega_f
 Axes velocity_loop_bandwidth_rad_s(const CascadedPidConfig& controller, const PlantModel& plant);
 Axes process_psd_for_bandwidth(const Axes& bandwidth_rad_s, const KalmanConfig& config, double dt_s);
 // `config` with Q set from the controller.
-KalmanConfig kalman_config_for_controller(const KalmanConfig& config, double bandwidth_factor,
+KalmanConfig kalman_config_for_controller(const KalmanConfig& config, const Axes& bandwidth_factor,
                                           const CascadedPidConfig& controller, const PlantModel& plant);
 // Cutoff = factor x velocity-loop bandwidth, at most kMaxBandwidthFractionOfNyquist of the Nyquist frequency.
-LowPassConfig low_pass_config_for_controller(double bandwidth_factor, const CascadedPidConfig& controller,
+LowPassConfig low_pass_config_for_controller(const Axes& bandwidth_factor, const CascadedPidConfig& controller,
                                              const PlantModel& plant);
 
 }  // namespace maglevcontrol

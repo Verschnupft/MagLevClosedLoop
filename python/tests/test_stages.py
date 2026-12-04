@@ -7,6 +7,7 @@ from maglevsim import MagLevSim, ZeroController
 from maglevsim.physics import cuboid_field_exact, euler_to_rotation_matrix
 
 from maglevclosedloop.config import (
+  ESTIMATORS,
   ClosedLoopConfig,
   ImcTuningConfig,
   KalmanConfig,
@@ -17,6 +18,7 @@ from maglevclosedloop.config import (
 from maglevclosedloop.factory import REPOSITORY_ROOT, build_closed_loop
 from maglevclosedloop.native import (
   CascadedPidController,
+  ConfiguredInitialPose,
   ConfiguredLoop,
   ControlLoop,
   CudaGaussNewtonPoseEstimator,
@@ -27,6 +29,7 @@ from maglevclosedloop.native import (
   NeuralPoseEstimator,
   NoCoilFieldCompensation,
   PiecewiseConstantReference,
+  ScheduledMotionProfile,
   TrapezoidalMotionProfile,
   cuda_available,
   imc_cascade_gains,
@@ -38,13 +41,15 @@ from maglevclosedloop.parameters import network_bytes, parameter_text
 from maglevclosedloop.plant import plant_arrays
 
 HOVER = (120.0, 120.0, 4.0, 0.0, 0.0, 0.0)
+LOG_MLP = REPOSITORY_ROOT / ESTIMATORS["log_mlp"].checkpoint_path
+GN_FIT = ESTIMATORS["kf_gauss_newton_offsets"].fit
 
 
 def test_kalman_filter_tracks_a_constant_velocity_ramp():
   dt = 250e-6
   velocity = torch.tensor([10.0, -5.0, 1.0, 0.5, -0.5, 20.0], dtype=torch.float64)
   start = torch.tensor(HOVER, dtype=torch.float64)
-  motion_filter = LinearKalmanFilter(KalmanConfig(), dt)
+  motion_filter = LinearKalmanFilter(KalmanConfig().with_fit(GN_FIT), dt)
   motion_filter.reset(start)
   steps = 2000  # 0.5 s; the tuned CA filter smooths strongly and settles slowly in z and tilt
   for k in range(1, steps + 1):
@@ -80,7 +85,7 @@ def test_low_pass_cutoff_follows_the_controller_and_sets_the_bandwidth():
   config = ClosedLoopConfig()
   plant = config.plant()
   controller = imc_cascade_gains(config.controller_tuning, plant)
-  cutoff = torch.tensor(low_pass_cutoff_for_controller(LowPassConfig(bandwidth_factor=5.0), controller, plant))
+  cutoff = torch.tensor(low_pass_cutoff_for_controller(LowPassConfig(bandwidth_factor=(5.0,) * 6), controller, plant))
   assert torch.allclose(cutoff[:3], 5.0 * torch.tensor(controller.velocity_kp[:3]) * 1000.0 / plant.mover_mass)
   dt, omega = plant.dt, cutoff[0].item()
   motion_filter = LowPassDifferenceFilter(cutoff, dt)
@@ -124,7 +129,7 @@ def make_estimator(name: str, config: ClosedLoopConfig):
   if name == "gauss_newton":
     # Iterated to convergence: checks the exact model; the loop default is one step per cycle.
     return GaussNewtonPoseEstimator(config.plant(), dataclasses.replace(config.gauss_newton, max_iterations=10))
-  return NeuralPoseEstimator.from_checkpoint(config.plant(), REPOSITORY_ROOT / config.neural.checkpoint_path)
+  return NeuralPoseEstimator.from_checkpoint(config.plant(), LOG_MLP)
 
 
 def simulated_hall(config: ClosedLoopConfig, pose) -> torch.Tensor:
@@ -169,7 +174,7 @@ def test_field_model_matches_the_simulator():
 
 def test_kalman_filter_has_the_requested_bandwidth():
   dt, bandwidth = 250e-6, 200.0  # rad/s; bandwidth * dt << 1, where the rule holds
-  config = KalmanConfig(bandwidth_factor=None)
+  config = KalmanConfig(bandwidth_factor=None).with_fit(GN_FIT)
   config = dataclasses.replace(config, process_psd=process_psd_for_bandwidth(torch.full((6,), bandwidth), config, dt))
   kalman = LinearKalmanFilter(config, dt)
   kalman.reset(torch.zeros(6))
@@ -239,6 +244,28 @@ def test_motion_profile_replans_a_running_move_continuously():
   assert profile.done(0.4) and abs(pose[-1, 0] - 118.0) < 1e-12
 
 
+def test_scheduled_motion_profile_lifts_and_lands_as_move_to_and_matches_the_parameter_file():
+  landed = (120.0, 120.0, 0.0, 0.0, 0.0, 0.0)
+  config = ClosedLoopConfig(initial_pose_mmdeg=landed, reference_schedule=((1.0, landed), (0.0, HOVER)),
+                            motion_profile=MotionProfileConfig())
+  scheduled = ScheduledMotionProfile(config.motion_profile, landed, config.reference_schedule)  # sorts the targets
+  manual = TrapezoidalMotionProfile(config.motion_profile, landed)
+  configured = ConfiguredLoop(parameter_text(config), None, NoCoilFieldCompensation(), landed)
+  shift = torch.tensor((-20.0, 15.0, 1.0, 0.0, 0.0, 30.0), dtype=torch.float64)  # the host's start pose differs
+  shifted = ConfiguredLoop(parameter_text(config), None, NoCoilFieldCompensation(), torch.tensor(landed) + shift)
+  assert torch.equal(scheduled.pose_mmdeg(-0.1), torch.tensor(landed, dtype=torch.float64))
+  manual.move_to(HOVER, 0.0)
+  for time_s in (0.0, 0.2, 0.5, 0.99):
+    assert torch.equal(scheduled.pose_mmdeg(time_s), manual.pose_mmdeg(time_s))
+  assert scheduled.pose_mmdeg(0.99)[2] == 4.0  # 4 mm at 10 mm/s and 200 mm/s^2: 0.45 s
+  manual.move_to(landed, 1.0)
+  for time_s in (1.0, 1.2, 2.0):
+    assert torch.equal(scheduled.pose_mmdeg(time_s), manual.pose_mmdeg(time_s))
+    assert torch.equal(configured.reference_pose(time_s), manual.pose_mmdeg(time_s))
+    assert torch.allclose(shifted.reference_pose(time_s), manual.pose_mmdeg(time_s) + shift)  # targets are offsets
+  assert scheduled.pose_mmdeg(2.0)[2] == 0.0
+
+
 def test_actuation_limits_coil_commands_with_lift_priority():
   config = ClosedLoopConfig()
   actuation = HalbachDqActuation(config.plant(), config.actuation)
@@ -286,7 +313,7 @@ def test_kalman_filter_with_input_follows_a_known_acceleration():
   wrench = torch.cat([force, torque])
   si = torch.tensor([1e-3] * 3 + [math.pi / 180] * 3, dtype=torch.float64)
   start = torch.tensor(HOVER, dtype=torch.float64)
-  config = KalmanConfig(bandwidth_factor=None, process_psd=(1e-12,) * 6)  # almost no unknown acceleration
+  config = KalmanConfig(bandwidth_factor=None, process_psd=(1e-12,) * 6).with_fit(GN_FIT)  # almost no unknown acceleration
   # Without a plant the input is ignored: same output as with no input.
   filters = {"input": LinearKalmanFilter(config, dt, plant), "ignored": LinearKalmanFilter(config, dt),
              "none": LinearKalmanFilter(config, dt)}
@@ -302,7 +329,7 @@ def test_kalman_filter_with_input_follows_a_known_acceleration():
 
 
 def test_kalman_filter_aligns_the_yaw_branch():
-  kalman = LinearKalmanFilter(KalmanConfig(), 250e-6)
+  kalman = LinearKalmanFilter(KalmanConfig().with_fit(GN_FIT), 250e-6)
   kalman.reset(torch.tensor(HOVER, dtype=torch.float64))
   kalman.predict()
   kalman.update(torch.tensor(HOVER, dtype=torch.float64))
@@ -329,6 +356,13 @@ def test_control_loop_needs_init():
     ControlLoop().reset(HOVER)
 
 
+def test_only_the_estimators_of_the_list_exist():
+  with pytest.raises(ValueError, match="Unknown estimator 'gauss_newton'"):
+    ClosedLoopConfig(estimator="gauss_newton")
+  for name, parts in ESTIMATORS.items():  # single-frame estimators never get a Kalman filter
+    assert parts.motion_filter == ("kalman" if name.startswith("kf_") or name == "oracle" else "low_pass")
+
+
 def test_a_failed_constructor_check_is_reported():
   config = ClosedLoopConfig()
   with pytest.raises(RuntimeError, match="max_iterations must be at least 1"):
@@ -338,7 +372,7 @@ def test_a_failed_constructor_check_is_reported():
 def gauss_newton_loop(config: ClosedLoopConfig, plausibility: PlausibilityConfig) -> ControlLoop:
   plant = config.plant()
   controller = imc_cascade_gains(config.controller_tuning, plant)
-  kalman = kalman_config_for_controller(config.gauss_newton.kalman, controller, plant)
+  kalman = kalman_config_for_controller(config.kalman(), controller, plant)
   loop = ControlLoop()
   loop.init(
     NoCoilFieldCompensation(), GaussNewtonPoseEstimator(plant, config.gauss_newton), LinearKalmanFilter(kalman, plant.dt),
@@ -376,17 +410,15 @@ def test_control_loop_rejects_an_estimate_far_from_the_prediction():
   assert (cycle.status, cycle.rejection, cycle.rejected_cycles) == ("ok", "innovation", 1)
 
 
-@pytest.mark.parametrize(
-  ("estimator", "motion_filter"), [("gauss_newton", "kalman"), ("neural", "kalman"), ("gauss_newton", "low_pass")],
-)
-def test_configured_loop_matches_the_python_wiring(estimator, motion_filter):
-  config = ClosedLoopConfig(estimator=estimator, motion_filter=motion_filter)
+@pytest.mark.parametrize("estimator", ["kf_gauss_newton_offsets", "kf_log_mlp", "gauss_newton_offsets", "log_mlp"])
+def test_configured_loop_matches_the_python_wiring(estimator):
+  config = ClosedLoopConfig(estimator=estimator)
   stages = build_closed_loop(config)
   wired = ControlLoop()
   wired.init(stages.compensation, stages.estimator, stages.motion_filter, stages.controller, stages.actuation,
              config.initial_pose_mmdeg, config.plausibility)
-  network = network_bytes(REPOSITORY_ROOT / config.neural.checkpoint_path) if estimator == "neural" else None
-  configured = ConfiguredLoop(parameter_text(config), network, NoCoilFieldCompensation())
+  network = network_bytes(LOG_MLP) if config.parts.pose_estimator == "neural" else None
+  configured = ConfiguredLoop(parameter_text(config), network, NoCoilFieldCompensation(), config.initial_pose_mmdeg)
   currents, reference = torch.zeros(1, 24, 3), (121.0, 120.0, 4.0, 0.0, 0.0, 0.0)
   for k in range(20):
     pose = torch.tensor(HOVER, dtype=torch.float64) + 0.05 * math.sin(0.3 * k) * torch.tensor([1.0, -0.5, 0.2, 0.3, 0.2, 1.0])
@@ -405,7 +437,22 @@ def test_parameter_file_errors_name_the_key():
     (text.replace("plant.dt_s = ", "plant.dt_s = x"), "not a finite number in key plant.dt_s"),
   ):
     with pytest.raises(RuntimeError, match=message):
-      ConfiguredLoop(broken, None, NoCoilFieldCompensation())
+      ConfiguredLoop(broken, None, NoCoilFieldCompensation(), HOVER)
+
+
+@pytest.mark.parametrize("grid_cols, pose", [
+  (1, (131.0, 104.0, 1.0, 0.0, 0.0, -30.0)),  # yaw -30 deg is the mover at 60 deg (tilt would swap roll and pitch)
+  (2, (300.0, 125.0, 1.5, -0.2, 0.1, 12.0)),  # second tile: the first window comes from the field centroid
+])
+def test_initial_pose_needs_no_prior_and_takes_the_yaw_branch_in_0_to_90(grid_cols, pose):
+  config = ClosedLoopConfig(grid_cols=grid_cols, initial_pose_frames=3)
+  initial = ConfiguredInitialPose(parameter_text(config), network_bytes(LOG_MLP))
+  hall = mover_field(config, pose)
+  assert [initial.add(hall) for _ in range(3)] == [False, False, True]
+  expected = torch.tensor(pose, dtype=torch.float64)
+  expected[5] %= 90.0
+  error = initial.pose_mmdeg() - expected
+  assert (error[:3].abs() < 0.1).all() and (error[3:].abs() < 0.2).all()  # log MLP accuracy, mm and deg
 
 
 needs_cuda = pytest.mark.skipif(not cuda_available(), reason="CPU build (set TENSORRT_ROOT for the CUDA build)")
@@ -449,7 +496,7 @@ def test_tensorrt_networks_estimate_the_pose(network):
 def test_tensorrt_mlp_matches_the_cpu_mlp():
   pose = (300.0, 250.0, 3.5, -0.4, 0.2, 5.0)
   config = ClosedLoopConfig(grid_rows=2, grid_cols=3)
-  path = REPOSITORY_ROOT / config.neural.checkpoint_path
+  path = LOG_MLP
   hall, prior = mover_field(config, pose), torch.tensor(pose, dtype=torch.float64) + PRIOR_ERROR
   cpu = NeuralPoseEstimator.from_checkpoint(config.plant(), path).estimate(hall, prior, prior)
   tensorrt = NeuralPoseEstimator.from_checkpoint(config.plant(), path, "tensorrt").estimate(hall, prior, prior)

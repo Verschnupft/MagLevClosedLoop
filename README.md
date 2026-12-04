@@ -5,7 +5,8 @@ Minimal closed-loop control of the [MagLevSim](https://github.com/PhilippH18/Mag
 The control logic is C++ in [cpp/](cpp/) (library `maglevcontrol`), so that the same code can run on the real system.
 The loop is built from exchangeable stages: coil-field compensation, pose estimation, motion filter, controller,
 and actuation (wrench to coil currents). A small Python adapter connects the C++ loop to the simulator.
-See [docs/architecture.md](docs/architecture.md).
+See [docs/architecture.md](docs/architecture.md); the estimators of the thesis and their status are in
+[docs/estimators.md](docs/estimators.md).
 
 ## Setup
 
@@ -21,7 +22,7 @@ The Python adapter builds `cpp/build/` on first use and rebuilds changed sources
 
 ## Run
 
-Edit `CONFIG` in [python/run.py](python/run.py) (grid size, initial pose, setpoints, duration, estimator), then, in `python/`:
+Edit `CONFIG` in [python/run.py](python/run.py) (grid size, initial pose, setpoints, duration, estimator from [docs/estimators.md](docs/estimators.md)), then, in `python/`:
 
 ```bash
 .venv/Scripts/python run.py

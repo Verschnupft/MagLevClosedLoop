@@ -15,7 +15,7 @@ from .native import (
   NoCoilFieldCompensation,
   OracleEstimator,
   PiecewiseConstantReference,
-  TrapezoidalMotionProfile,
+  ScheduledMotionProfile,
   imc_cascade_gains,
   kalman_config_for_controller,
   low_pass_cutoff_for_controller,
@@ -31,35 +31,29 @@ def build_closed_loop(config: ClosedLoopConfig) -> ClosedLoop:
   sim = MagLevSim(config=plant, controller=ZeroController())
   controller = imc_cascade_gains(config.controller_tuning, plant)
 
-  if config.estimator == "gauss_newton":
+  parts = config.parts
+  if parts.pose_estimator == "gauss_newton":
     devices = {"cpu": GaussNewtonPoseEstimator, "cuda": CudaGaussNewtonPoseEstimator}
     if config.gauss_newton.device not in devices:
       raise ValueError(f"Unknown Gauss-Newton device {config.gauss_newton.device!r}")
     estimator = devices[config.gauss_newton.device](plant, config.gauss_newton)
-  elif config.estimator == "neural":
+  elif parts.pose_estimator == "neural":
     estimator = NeuralPoseEstimator.from_checkpoint(
-      plant, REPOSITORY_ROOT / config.neural.checkpoint_path, runtime=config.neural.runtime,
+      plant, REPOSITORY_ROOT / parts.checkpoint_path, runtime=config.neural.runtime,
     )
-  elif config.estimator == "oracle":
+  else:
     estimator = OracleEstimator()
-  else:
-    raise ValueError(f"Unknown estimator {config.estimator!r}")
 
-  if config.motion_filter == "kalman":
-    # R belongs to the estimator (the oracle uses the Gauss-Newton values); Q may follow the controller.
-    kalman = config.neural.kalman if config.estimator == "neural" else config.gauss_newton.kalman
-    kalman = kalman_config_for_controller(kalman, controller, plant)
+  if parts.motion_filter == "kalman":
+    kalman = kalman_config_for_controller(config.kalman(), controller, plant)  # Q may follow the controller
     motion_filter = LinearKalmanFilter(kalman, dt_s=plant.dt, plant=plant if kalman.control_input else None)
-  elif config.motion_filter == "low_pass":
-    motion_filter = LowPassDifferenceFilter(low_pass_cutoff_for_controller(config.low_pass, controller, plant), plant.dt)
   else:
-    raise ValueError(f"Unknown motion filter {config.motion_filter!r}")
+    motion_filter = LowPassDifferenceFilter(low_pass_cutoff_for_controller(config.low_pass, controller, plant), plant.dt)
 
   if config.motion_profile is None:
-    reference, targets = PiecewiseConstantReference(config.reference_schedule), ()
+    reference = PiecewiseConstantReference(config.reference_schedule)
   else:
-    reference = TrapezoidalMotionProfile(config.motion_profile, config.initial_pose_mmdeg)
-    targets = config.reference_schedule
+    reference = ScheduledMotionProfile(config.motion_profile, config.initial_pose_mmdeg, config.reference_schedule)
   return ClosedLoop(
     sim=sim,
     reference=reference,
@@ -68,6 +62,5 @@ def build_closed_loop(config: ClosedLoopConfig) -> ClosedLoop:
     motion_filter=motion_filter,
     controller=CascadedPidController(controller, dt_s=plant.dt),
     actuation=HalbachDqActuation(plant, config.actuation),
-    targets=targets,
     plausibility=config.plausibility,
   )

@@ -22,6 +22,7 @@
 #include "maglevcontrol/filtering/kalman.hpp"
 #include "maglevcontrol/filtering/low_pass_difference.hpp"
 #include "maglevcontrol/reference/piecewise_constant.hpp"
+#include "maglevcontrol/reference/scheduled_motion.hpp"
 #include "maglevcontrol/reference/trapezoidal_motion.hpp"
 #ifdef MAGLEVCONTROL_HAS_CUDA
 #include "maglevcontrol/estimation/cuda_gauss_newton.hpp"
@@ -56,6 +57,9 @@ struct mlc_control_loop {
 };
 struct mlc_configured_loop {
   mc::ConfiguredLoop loop;
+};
+struct mlc_configured_initial_pose {
+  mc::ConfiguredInitialPose initial;
 };
 
 namespace {
@@ -291,6 +295,17 @@ mlc_reference* mlc_trapezoidal_motion_profile_create(const mlc_motion_limits* li
     return new mlc_reference{make_stage<mc::TrapezoidalMotionProfile>(config, to_array<6>(initial_pose))};
   });
 }
+mlc_reference* mlc_scheduled_motion_profile_create(const mlc_motion_limits* limits, const double* initial_pose,
+                                                   int count, const double* times_s, const double* poses) {
+  return guarded_create<mlc_reference>([&] {
+    const auto& l = require(limits);
+    const mc::MotionLimits config{to_array<6>(l.max_velocity), to_array<6>(l.acceleration), to_array<6>(l.deceleration)};
+    std::vector<std::pair<double, mc::Pose>> targets;
+    for (int i = 0; i < count; ++i) targets.emplace_back(require(times_s + i), to_array<6>(poses + 6 * i));
+    return new mlc_reference{
+        make_stage<mc::ScheduledMotionProfile>(config, to_array<6>(initial_pose), std::move(targets))};
+  });
+}
 int mlc_motion_profile_move_to(mlc_reference* reference, const double* target, double time_s) {
   return guarded([&] { motion_profile(reference).move_to(to_array<6>(target), time_s); });
 }
@@ -493,20 +508,20 @@ int mlc_process_psd_for_bandwidth(const double* bandwidth_rad_s, const mlc_kalma
                                   double* psd_out) {
   return guarded([&] { copy_out(mc::process_psd_for_bandwidth(to_array<6>(bandwidth_rad_s), to_kalman(require(config)), dt_s), psd_out); });
 }
-int mlc_kalman_config_for_controller(const mlc_kalman_config* config, double bandwidth_factor,
+int mlc_kalman_config_for_controller(const mlc_kalman_config* config, const double* bandwidth_factor,
                                      const mlc_cascaded_pid_config* controller, const mlc_plant* plant,
                                      mlc_kalman_config* config_out) {
   return guarded([&] {
-    const mc::KalmanConfig result = mc::kalman_config_for_controller(to_kalman(require(config)), bandwidth_factor,
+    const mc::KalmanConfig result = mc::kalman_config_for_controller(to_kalman(require(config)), to_array<6>(bandwidth_factor),
                                                                      to_pid(require(controller)), require(plant).model);
     require(config_out) = from_kalman(result);
   });
 }
-int mlc_low_pass_config_for_controller(double bandwidth_factor, const mlc_cascaded_pid_config* controller,
+int mlc_low_pass_config_for_controller(const double* bandwidth_factor, const mlc_cascaded_pid_config* controller,
                                        const mlc_plant* plant, mlc_low_pass_config* config_out) {
   return guarded([&] {
     const mc::LowPassConfig result =
-        mc::low_pass_config_for_controller(bandwidth_factor, to_pid(require(controller)), require(plant).model);
+        mc::low_pass_config_for_controller(to_array<6>(bandwidth_factor), to_pid(require(controller)), require(plant).model);
     copy_out(result.cutoff_rad_s, require(config_out).cutoff_rad_s);
   });
 }
@@ -543,19 +558,44 @@ int mlc_control_loop_step(mlc_control_loop* loop, int tile_count, const double* 
 }
 void mlc_control_loop_destroy(mlc_control_loop* loop) { delete loop; }
 
+mlc_configured_initial_pose* mlc_configured_initial_pose_create(const char* parameters, size_t parameters_size,
+                                                                const unsigned char* network, size_t network_size) {
+  return guarded_create<mlc_configured_initial_pose>([&] {
+    auto created = std::make_unique<mlc_configured_initial_pose>();
+    ok(created->initial.init({&require(parameters), parameters_size}, {&require(network), network_size}));
+    return created.release();
+  });
+}
+int mlc_configured_initial_pose_add(mlc_configured_initial_pose* initial, const double* hall_counts, int* done_out) {
+  return guarded([&] {
+    const std::size_t n = require(initial).initial.tile_count();
+    bool done = false;
+    ok(initial->initial.add({&require(hall_counts), n * mc::kHallValuesPerTile}, done));
+    require(done_out) = done ? 1 : 0;
+  });
+}
+int mlc_configured_initial_pose_pose(const mlc_configured_initial_pose* initial, double* pose_out) {
+  return guarded([&] { copy_out(require(initial).initial.pose_mmdeg(), pose_out); });
+}
+void mlc_configured_initial_pose_destroy(mlc_configured_initial_pose* initial) { delete initial; }
+
 mlc_configured_loop* mlc_configured_loop_create(const char* parameters, size_t parameters_size,
                                                 const unsigned char* network, size_t network_size,
-                                                mlc_compensation* compensation) {
+                                                mlc_compensation* compensation, const double* initial_pose) {
   return guarded_create<mlc_configured_loop>([&] {
     auto created = std::make_unique<mlc_configured_loop>();
     const std::span<const unsigned char> network_bytes =
         network == nullptr ? std::span<const unsigned char>() : std::span<const unsigned char>(network, network_size);
-    ok(created->loop.init({&require(parameters), parameters_size}, network_bytes, *require(compensation).stage));
+    ok(created->loop.init({&require(parameters), parameters_size}, network_bytes, *require(compensation).stage,
+                          to_array<6>(initial_pose)));
     return created.release();
   });
 }
 int mlc_configured_loop_tile_count(const mlc_configured_loop* loop, int* tile_count_out) {
   return guarded([&] { require(tile_count_out) = static_cast<int>(require(loop).loop.plant().tile_count()); });
+}
+int mlc_configured_loop_reference_pose(const mlc_configured_loop* loop, double time_s, double* pose_out) {
+  return guarded([&] { copy_out(require(loop).loop.reference().pose_mmdeg(time_s), pose_out); });
 }
 int mlc_configured_loop_reset(mlc_configured_loop* loop) {
   return guarded([&] { ok(require(loop).loop.reset()); });

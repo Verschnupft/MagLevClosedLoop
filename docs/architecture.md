@@ -19,10 +19,10 @@ cpp/                              C++ library maglevcontrol (C++20, no third-par
     rotation.hpp                  Euler angles (MagLevSim convention), yaw branch
     control_loop.hpp              ControlLoop: init with the stages, then one step per cycle; plausibility checks
     parameters.hpp                parameter text file and network file readers (hardware host)
-    configured_loop.hpp           ConfiguredLoop: the CPU loop built from those files (hardware host)
-    reference/                    piecewise_constant (steps), trapezoidal_motion (setpoint generator)
+    configured_loop.hpp           ConfiguredLoop: the CPU loop built from those files; ConfiguredInitialPose (hardware host)
+    reference/                    piecewise_constant (steps), trapezoidal_motion (setpoint generator), scheduled_motion
     compensation/                 passthrough
-    estimation/                   gauss_newton, hall_field_model, cuboid_field, neural, oracle;
+    estimation/                   gauss_newton, hall_field_model, cuboid_field, neural, oracle, initial_pose;
                                   GPU: cuda_gauss_newton, tensorrt_network
     filtering/                    kalman, low_pass_difference, bandwidth (Q and cutoff from the controller)
     control/                      cascaded_pid, imc (gains from the plant and lambda)
@@ -59,7 +59,7 @@ the hardware the setpoint can come from outside.
 
 | Stage | Interface method | Implementations | Origin |
 |---|---|---|---|
-| Reference | `pose_mmdeg(time_s)` | `PiecewiseConstantReference` (steps, default); `TrapezoidalMotionProfile` (`move_to(target, time_s)`) | new |
+| Reference | `pose_mmdeg(time_s)` | `PiecewiseConstantReference` (steps, default); `TrapezoidalMotionProfile` (`move_to(target, time_s)`); `ScheduledMotionProfile` (fixed (time, target) moves) | new |
 | Compensation | `compensate(hall, currents, out)` -> Status | `NoCoilFieldCompensation` (pass-through) | new |
 | Pose estimation | `estimate(hall, prior, initial, pose)` -> Status | `GaussNewtonPoseEstimator` (CPU), `CudaGaussNewtonPoseEstimator` (GPU), `NeuralPoseEstimator` with `MlpNetwork` (CPU) or `TensorRtNetwork` (GPU), `OracleEstimator` | MagLevPoseEstimation |
 | Motion filter | `predict(input_wrench)`, `update(pose or empty)` | `LinearKalmanFilter` (constant acceleration, default); `LowPassDifferenceFilter` (no pose smoothing) | MagLevPoseEstimation (`kf_ca_const_*`); new |
@@ -74,13 +74,14 @@ the hardware the setpoint can come from outside.
 - **Neural:** network, input/output normalization and pose decoder come from the checkpoint; the 50-sensor window
   follows the last pose. TensorRT runs in float32 without TF32 (agrees with PyTorch float64 to 1e-5 mm/deg).
 - **Kalman filter:** per axis, SI units, Joseph update; the measurement is moved to the yaw branch of the prediction.
-  R belongs to the estimator (`GaussNewtonConfig.kalman`, `NeuralConfig.kalman`). Q follows the controller: filter
-  bandwidth = `bandwidth_factor` x velocity-loop bandwidth (kp / m), Q = r dt omega_f^6 (Butterworth poles at omega_f);
-  `bandwidth_factor=None` uses `process_psd`. `control_input=True` (default False) adds the acceleration of the achieved
-  wrench (B u) in the prediction.
-- **Low-pass difference filter** (`motion_filter="low_pass"`): the estimate passes through unchanged; velocity = backward
-  difference through a first-order low-pass, cutoff = `LowPassConfig.bandwidth_factor` x velocity-loop bandwidth (as the
-  Kalman rule). The prediction is the last estimate, so Gauss-Newton starts from the previous estimate.
+  R is the chapter-8 fit of the pose estimator (`Estimator.fit` in `config.ESTIMATORS`; `KalmanConfig` values override
+  it). Q follows the controller: filter bandwidth = `bandwidth_factor` (per axis) x velocity-loop bandwidth (kp / m),
+  Q = r dt omega_f^6 (Butterworth poles at omega_f); `bandwidth_factor=None` uses the open-loop `process_psd` of the fit.
+  `control_input=True` (default) adds the acceleration of the achieved wrench (B u) in the prediction.
+- **Low-pass difference filter** (single-frame estimators, [estimators.md](estimators.md)): the estimate passes through
+  unchanged; velocity = backward difference through a first-order low-pass, cutoff = `LowPassConfig.bandwidth_factor` (per axis) x
+  velocity-loop bandwidth (as the Kalman rule). The prediction is the last estimate, so Gauss-Newton starts from the
+  previous estimate.
 - **Controller tuning (`control/imc.hpp`):** velocity plant m dv/dt = F - c v. kp = m / lambda;
   Ti = min(m / c, `integral_time_to_lambda_ratio` lambda) (SIMC; infinity gives pure IMC), ki = kp / Ti; position gain
   1 / (`position_to_velocity_ratio` lambda); m g on Fz. No velocity or acceleration feed-forward.
@@ -88,7 +89,9 @@ the hardware the setpoint can come from outside.
   (back-calculation, k_aw = ki / kp).
 - **Setpoint generator:** `TrapezoidalMotionProfile` as PLCopen `MC_MoveAbsolute` per axis: maximum velocity,
   acceleration, deceleration at construction; a new target replaces a running move with a continuous setpoint. The axes
-  move independently. With `ClosedLoopConfig.motion_profile` set, each `reference_schedule` entry starts a move.
+  move independently. `ScheduledMotionProfile` plans a fixed list of (time, target) moves at construction. With
+  `ClosedLoopConfig.motion_profile` set, each `reference_schedule` entry starts a move; the parameter file always
+  carries this sequence (`motion.*`) and `ConfiguredLoop::reference()` evaluates it (lift and landing for the hardware).
 
 ## One cycle (250 us)
 
@@ -118,9 +121,11 @@ them, then the estimate: stage status, finite, x/y/z range, tilt, innovation aga
 ## Hardware host
 
 `export.py` writes `parameters.txt` (`key = value`, the values `factory.py` gives the stages: plant, final controller
-gains, Kalman Q or low-pass cutoff, actuation, plausibility, start pose) and `network.bin` (CPU MLP). The host reads both files into
-memory and calls `ConfiguredLoop::init(text, network, compensation)`; the compensation is the host's. Unknown or
-missing keys fail with the key name. The CPU stages only; the GPU stages are not part of the files.
+gains, Kalman Q or low-pass cutoff, actuation, plausibility, frames of the start pose, motion sequence as offsets from
+the start pose) and `network.bin` (CPU MLP of the estimator, else the log MLP). The host reads both files into memory.
+With the coils off it feeds Hall frames to `ConfiguredInitialPose` until `done` (`InitialPoseEstimator`: log MLP without
+prior, mean over the frames, yaw in [0, 90) deg), then calls `ConfiguredLoop::init(text, network, compensation,
+start_pose)`; the compensation is the host's. Unknown or missing keys fail with the key name. The CPU stages only; the GPU stages are not part of the files.
 
 ## Frames and units
 
