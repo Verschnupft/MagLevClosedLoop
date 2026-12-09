@@ -65,6 +65,11 @@ time (about 50 ms per cycle).
   `-fno-exceptions`) and reads its values from files (`export.py`: `parameters.txt`, `network.bin`;
   `ConfiguredLoop`). The coil-field compensation and an actuation that includes yaw come from the user later as
   finished stages.
+- **Supervisor's template (branch `maglevctl`, 2026-12-09):** `maglevctl/` is the supervisor's controller, copied
+  from `../maglevctl_student` (read-only reference); `simulation/` runs it in MagLevSim in WSL. Its TwinCAT module
+  loads the Linux library with `dlopen` and calls TensorRT / ONNX Runtime from it, so the hardware host is TwinCAT on
+  Linux with a user-space library, not a kernel module without CUDA (from the code, not yet confirmed). Next step:
+  convert this repository's stages into that structure.
 - **Motion sequence instead of sequence control** (2026-11-30): the parameter file holds a fixed list of (time, target)
   moves of the trapezoidal profile (`ScheduledMotionProfile`, `motion.*`), as offsets from the start pose;
   `export.py` lifts by 3 mm (z 1 to 4 mm) at 0 s and lands on the start height at 3 s. The host evaluates

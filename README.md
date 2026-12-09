@@ -36,6 +36,21 @@ In `python/`:
 .venv/Scripts/python -m pytest
 ```
 
+## maglevctl in the simulation (WSL)
+
+`maglevctl/` is the supervisor's controller for the hardware (`libmaglevctl.so`, called by the TwinCAT module
+`twincat/NeuralControl.cpp`), copied unchanged except `src/wrench_to_currents.cpp` (port of `HalbachDqActuation`,
+ignores yaw). `simulation/` runs it in MagLevSim. Both are Linux code: build and run them in WSL, from the repository
+root:
+
+```bash
+export UV_PROJECT_ENVIRONMENT=~/.venvs/maglevctlsim PY=~/.venvs/maglevctlsim/bin/python
+(cd simulation && uv sync)
+tar -xzf ../maglevctl_student.tar.gz maglevctl/third_party/onnxruntime/lib   # not committed
+(cd maglevctl && sh tools/fetch_cuda_headers.sh && make PY=$PY && make PY=$PY test)
+(cd simulation && $PY run.py && $PY -m pytest)
+```
+
 ## C++ library without Python
 
 ```bash

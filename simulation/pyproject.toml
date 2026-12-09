@@ -1,0 +1,29 @@
+[project]
+name = "maglevctlsim"
+version = "0.1.0"
+description = "MagLevSim host for libmaglevctl (maglevctl/), run in WSL"
+requires-python = ">=3.12"
+dependencies = [
+    "maglevsim",
+    "numpy>=2.0",
+    "torch>=2.9",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+maglevsim = { path = "../external/MagLevSim", editable = true }
+
+[dependency-groups]
+dev = [
+    "pip",  # maglevctl/tools/fetch_cuda_headers.sh runs `python -m pip`
+    "pytest>=8.0",
+    "ruff>=0.12",
+    "tensorrt-cu13",  # libnvinfer.so.11 for the maglevctl Makefile (TRT_LIB)
+]
+
+[tool.ruff]
+indent-width = 2
+line-length = 120

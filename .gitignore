@@ -11,6 +11,9 @@ dist/
 .ruff_cache/
 .uv-cache*/
 
+# libonnxruntime.so (23 MB, Linux) of the supervisor's package; extract it from maglevctl_student.tar.gz
+/maglevctl/third_party/onnxruntime/lib/
+
 # Generated run output
 /outputs/
 
