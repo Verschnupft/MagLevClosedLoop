@@ -19,6 +19,10 @@ public:
     // Returns true if accepted.
     bool fit(const float* hall, const float* p0, const float* R0, float* p, float* R);
     bool tracking() const { return tracking_; }
+    // Gauss-Newton iterations on the given sensors (index = tile * 50 + sensor) from p / R (updated in place); chi2:
+    // per channel, of the last iteration. False if a step failed (singular or not finite). No track, no checks.
+    bool iterate(const float* hall, const int* sensors, int n, int n_iter, float* p, float* R, float& chi2) const;
+    static const float MAX_CHI2;   // worse fit -> rejected
     void reset() { tracking_ = false; n_rejected_ = 0; }
 
 private:

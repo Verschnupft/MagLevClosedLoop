@@ -64,7 +64,7 @@ def test_every_thesis_config_builds(config):
   maglevctl.Controller(config).close()
 
 
-@pytest.mark.parametrize("name", ["log_mlp", "kf_log_mlp", "kf_log_cnn"])
+@pytest.mark.parametrize("name", ["log_mlp", "kf_log_mlp", "kf_log_cnn", "gauss_newton", "kf_gauss_newton"])
 def test_thesis_estimators_track_a_lying_mover(sim, name):
   log = run(sim, THESIS / f"{name}.ini", 300, (124.0, 117.0, 0.0, 0.0, 0.0, 4.0))
   error = pose_error(log)[100:]
@@ -76,7 +76,11 @@ def test_thesis_estimators_track_a_lying_mover(sim, name):
 @pytest.mark.parametrize(("extra", "message"), [
   ("[filter]\nname = low_pass\ncutoff_rad_s = 150 150 150 150 150 150\n", "has its own filter"),
   ("[controller]\nname = lqr\n", "unknown controller.name lqr"),
-  ("[estimator]\nname = gauss_newton\n", "unknown estimator.name gauss_newton"),
+  ("[estimator]\nname = ekf\n", "unknown estimator.name ekf"),
+  ("[sequence]\nname = program\nprogram = missing.txt\n", "sequence.program: cannot read"),
+  ("[sequence]\nname = program\nprogram = ../maglevctl/trajectories/t1_lift_hold_land.txt\n[motion]\nmax_jerk = 1 2\n",
+   "motion.max_jerk: 6 values"),
+  ("[controller]\nname = imc\n[control]\nlambda_s = 0 0 0 0 0 0\n", "must be > 0"),
 ])
 def test_bad_stage_configs_are_refused(tmp_path, extra, message):
   config = tmp_path / "bad.ini"
@@ -99,3 +103,38 @@ def test_passive_sequence_sends_no_current_and_still_estimates(sim):
 def test_a_network_refuses_another_sensor_selection_than_its_training_one():
   with pytest.raises(RuntimeError, match="trained on the sensor selection 'tile_window'"):
     maglevctl.Controller(THESIS / "log_mlp.ini", overrides="[sensors]\nname = nearest\ncount = 24\n")
+
+
+TRAJECTORIES = REPOSITORY_ROOT / "maglevctl" / "trajectories"
+BECKHOFF = ((100, 100, 5, 5, 5, 90), (200, 200, 20, 20, 20, 180), (1000, 1000, 100, 100, 100, 900))
+
+
+def test_motion_profile_moves_on_a_straight_line_within_the_limits():
+  start, target = np.array([120.0, 120.0, 0.0, 0.0, 0.0, 4.0]), np.array([170.0, 140.0, 4.0, 1.0, -1.0, 0.0])
+  motion = maglevctl.Motion(*BECKHOFF, start)
+  assert motion.move_to(target)
+  assert not motion.move_to(start)  # a move runs
+  dt, poses, velocities, accelerations = 0.00025, [], [], []
+  while True:
+    moving, pose, velocity, acceleration = motion.step(dt)
+    poses.append(pose), velocities.append(velocity), accelerations.append(acceleration)
+    if not moving:
+      break
+  poses, velocities, accelerations = np.array(poses), np.array(velocities), np.array(accelerations)
+  np.testing.assert_array_equal(poses[-1], target)
+  s = (poses - start) / (target - start)  # the same path parameter on every axis: a straight line
+  np.testing.assert_allclose(s, s[:, :1].repeat(6, axis=1), atol=1e-9)
+  jerks = np.diff(accelerations, axis=0) / dt
+  for values, limit in zip((velocities, accelerations, jerks), BECKHOFF, strict=True):
+    planar = np.hypot(values[:, 0], values[:, 1])
+    assert planar.max() <= limit[0] * (1 + 1e-9)
+    assert (np.abs(values[:, 2:]) <= np.array(limit[2:]) * (1 + 1e-9)).all()
+  assert motion.move_to(start)
+
+
+@pytest.mark.parametrize("program", sorted(TRAJECTORIES.glob("*.txt")), ids=lambda path: path.stem)
+@pytest.mark.parametrize("controller", ["pid", "imc"])
+def test_trajectory_programs_build(program, controller):
+  maglevctl.Controller(THESIS / "kf_gauss_newton.ini",
+                       overrides=f"[sequence]\nname = program\nprogram = {program}\n[controller]\nname = {controller}\n"
+                       "[control]\nfeedforward = 1\n").close()

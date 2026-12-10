@@ -2,6 +2,7 @@
 
 #include "controller.hpp"
 #include "filtered_pose.hpp"
+#include "gauss_newton_pose.hpp"
 #include "network_pose.hpp"
 #include "no_compensation.hpp"
 #include "pose_filters.hpp"
@@ -37,13 +38,12 @@ static bool make_pose(const Config& c, const Grid& g, const MoverParams& mp, Sta
         s.pose.reset(new TemplatePoseEstimation());
         return s.pose->configure(c, g, err);
     }
+    if (name != "network" && name != "gauss_newton") { err = unknown("estimator", name); return false; }
+    std::unique_ptr<SensorSelection> sensors;
+    if (!make_sensors(c, g, sensors, err)) return false;
     std::unique_ptr<PoseEstimator> estimator;
-    if (name == "network") {
-        std::unique_ptr<SensorSelection> sensors;
-        if (!make_sensors(c, g, sensors, err)) return false;
-        estimator.reset(new NetworkPoseEstimator(std::move(sensors)));
-    }
-    else { err = unknown("estimator", name); return false; }
+    if (name == "network") estimator.reset(new NetworkPoseEstimator(std::move(sensors)));
+    else estimator.reset(new GaussNewtonPoseEstimator(std::move(sensors)));
     if (!estimator->configure(c, g, err)) return false;
     std::unique_ptr<PoseFilter> filter;
     if (filter_name == "low_pass") filter.reset(new LowPassFilter());
@@ -67,11 +67,13 @@ bool make_stages(const Config& c, const Grid& g, const MoverParams& mp, Stages& 
     name = c.str("sequence.name", "lift_off");
     if (name == "lift_off") s.sequence.reset(new LiftOffSequence());
     else if (name == "passive") s.sequence.reset(new PassiveSequence());
+    else if (name == "program") s.sequence.reset(new ProgramSequence());
     else { err = unknown("sequence", name); return false; }
     if (!s.sequence->configure(c, g, err)) return false;
 
     name = c.str("controller.name", "pid");
     if (name == "pid") s.controller.reset(new PidController());
+    else if (name == "imc") s.controller.reset(new ImcController());
     else { err = unknown("controller", name); return false; }
     if (!s.controller->configure(c, mp, err)) return false;
 

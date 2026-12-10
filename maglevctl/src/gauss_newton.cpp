@@ -14,7 +14,7 @@ static const int ITER_TRACK = 1;             // iterations per cycle while track
 static const int ITER_START = 4;             // iterations when starting without a track
 static const float MAX_STEP_TRACK = 0.002f;  // largest accepted correction per cycle while tracking (m)
 static const float MAX_STEP_START = 0.01f;   // ... when starting (m)
-static const float MAX_CHI2 = 1000.f;        // worse fit (chi^2 per channel) -> rejected
+const float GaussNewton::MAX_CHI2 = 1000.f;  // worse fit (chi^2 per channel) -> rejected
 static const unsigned DROP_AFTER = 40;       // consecutive rejections before the track is dropped
 static const float SIGMA[3] = {4.2f, 4.2f, 2.3f};   // Hall noise per channel [By, Bx, Bz], increments
 
@@ -66,14 +66,34 @@ bool GaussNewton::fit(const float* hall, const float* p0, const float* R0, float
         sd[k] = dd; sel[k] = t;
     }
 
+    float chi2 = 0.f;
+    const bool ok = iterate(hall, sel, N_FIT, start ? ITER_START : ITER_TRACK, p, R, chi2);
+    const float dx = p[0] - pstart[0], dy = p[1] - pstart[1], dz = p[2] - pstart[2];
+    const bool accept = ok && std::sqrt(dx * dx + dy * dy + dz * dz) <= (start ? MAX_STEP_START : MAX_STEP_TRACK) &&
+                        chi2 <= MAX_CHI2;
+    if (accept) {
+        for (int i = 0; i < 3; ++i) track_p_[i] = p[i];
+        for (int i = 0; i < 9; ++i) track_R_[i] = R[i];
+        tracking_ = true;
+        n_rejected_ = 0;
+    } else {
+        for (int i = 0; i < 3; ++i) p[i] = pstart[i];
+        for (int i = 0; i < 9; ++i) R[i] = Rstart[i];
+        if (++n_rejected_ >= DROP_AFTER) reset();
+    }
+    return accept;
+}
+
+bool GaussNewton::iterate(const float* hall, const int* sel, int n, int n_iter, float* p, float* R, float& chi2) const
+{
+    const float* xy = sensor_xy_.data();
     float w[3];
     for (int c = 0; c < 3; ++c) w[c] = 1.f / (SIGMA[c] * SIGMA[c]);
     bool ok = true;
-    float chi2 = 0.f;
-    const int n_iter = start ? ITER_START : ITER_TRACK;
+    chi2 = 0.f;
     for (int it = 0; it < n_iter && ok; ++it) {
         double A[6][6] = {}, g[6] = {}, rr = 0.0;
-        for (int s = 0; s < N_FIT; ++s) {
+        for (int s = 0; s < n; ++s) {
             const int t = sel[s];
             const float fx = xy[2 * t], fy = xy[2 * t + 1];
             // field + gradient of all magnets at the sensor package centre (mover frame) ...
@@ -110,7 +130,7 @@ bool GaussNewton::fit(const float* hall, const float* p0, const float* R0, float
         for (int x = 0; x < 6; ++x) for (int y = 0; y < x; ++y) A[y][x] = A[x][y];
         float Af[6][6], gf[6], d[6];
         for (int x = 0; x < 6; ++x) { gf[x] = (float)g[x]; for (int y = 0; y < 6; ++y) Af[x][y] = (float)A[x][y]; }
-        chi2 = (float)(rr / (3.0 * N_FIT));
+        chi2 = (float)(rr / (3.0 * n));
         ok = prm::solve6(Af, gf, d);
         if (ok) {
             float Q[9], Rn[9];
@@ -125,20 +145,7 @@ bool GaussNewton::fit(const float* hall, const float* p0, const float* R0, float
             }
         }
     }
-    const float dx = p[0] - pstart[0], dy = p[1] - pstart[1], dz = p[2] - pstart[2];
-    const bool accept = ok && std::sqrt(dx * dx + dy * dy + dz * dz) <= (start ? MAX_STEP_START : MAX_STEP_TRACK) &&
-                        chi2 <= MAX_CHI2;
-    if (accept) {
-        for (int i = 0; i < 3; ++i) track_p_[i] = p[i];
-        for (int i = 0; i < 9; ++i) track_R_[i] = R[i];
-        tracking_ = true;
-        n_rejected_ = 0;
-    } else {
-        for (int i = 0; i < 3; ++i) p[i] = pstart[i];
-        for (int i = 0; i < 9; ++i) R[i] = Rstart[i];
-        if (++n_rejected_ >= DROP_AFTER) reset();
-    }
-    return accept;
+    return ok;
 }
 
 }  // namespace mlc

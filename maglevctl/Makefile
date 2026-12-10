@@ -34,7 +34,7 @@ LDLIBS := -L$(TRT_LIB) -l:libnvinfer.so.11 -l:libnvonnxparser.so.11 -Wl,-rpath,$
           -L$(ORT_HOME)/lib -lonnxruntime -Wl,-rpath,$(ORT_HOME)/lib
 
 OBJS := $(addprefix $(BUILD)/, maglevctl.o factory.o stator_compensation.o template_pose.o filtered_pose.o \
-          network_pose.o pose_network.o sensor_selection.o pose_filters.o sequence.o controller.o wrench_to_currents.o gauss_newton.o network.o \
+          network_pose.o gauss_newton_pose.o pose_network.o sensor_selection.o motion_profile.o pose_filters.o sequence.o controller.o wrench_to_currents.o gauss_newton.o network.o \
           sensor_window.o)
 HDRS := include/maglevctl.h $(wildcard src/*.hpp src/*.h third_party/nc/*.h)
 

@@ -64,8 +64,10 @@ def sim_overrides(sim: MagLevSim) -> str | None:
   return NO_COMPENSATION if sim.config.scaling_const_stator == 0.0 else None
 
 
-def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg) -> LoopLog:
-  controller = maglevctl.Controller(config, overrides=sim_overrides(sim))
+def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg, overrides: str = "",
+        stop_after_done: int | None = None) -> LoopLog:
+  """At most `cycles` cycles; with `stop_after_done`, that many more once the sequence has ended (program)."""
+  controller = maglevctl.Controller(config, overrides=(sim_overrides(sim) or "") + overrides or None)
   if controller.tiles != sim.tile_count:
     raise ValueError(f"{config} has {controller.tiles} tiles, the simulator {sim.tile_count}")
   timer = CycleTimer(controller)
@@ -75,7 +77,14 @@ def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg) -> LoopLo
 
   command = np.zeros((sim.tile_count, 24, 3))
   rows = {name: [] for name in ("true_pose", "estimated_pose", "reference", "command", "hall")}
+  remaining = None
   for _ in range(cycles):
+    if remaining is None and stop_after_done is not None and controller.sequence_done():
+      remaining = stop_after_done
+    if remaining is not None:
+      if remaining == 0:
+        break
+      remaining -= 1
     true_pose = sim.actual_pose_global_mmdeg().detach().cpu().double().numpy()
     # Hall data of this step: sampled at `true_pose`, with the coil field of `command` (the one applied now).
     result = sim.step(reference, command_dqphi=command)

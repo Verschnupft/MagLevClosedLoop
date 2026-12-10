@@ -32,7 +32,8 @@ private:
 };
 
 // [controller] name = pid: the template's PID, gains from [control] (xy_kp, xy_kd, xy_ki, xy_imax, z_..., roll_pitch_...,
-// yaw_...; defaults above).
+// yaw_...; defaults above). [control] feedforward = 1 (default 0): adds the reference acceleration, and the damping
+// acts on the velocity error instead of the velocity.
 class PidController : public Controller {
 public:
     bool configure(const Config& c, const MoverParams& mp, std::string& err) override;
@@ -43,9 +44,31 @@ private:
     ControlParams c_;
     MoverParams mp_;
     float dt_ = 0.00025f;
+    bool feedforward_ = false;
     float integ_[3] = {}, integ_rp_[3] = {}, integ_yaw_ = 0.f;
     bool ref_valid_ = false;
     float R_ref_prev_[9] = {}, omega_ref_[3] = {};
+};
+
+// [controller] name = imc: per-axis cascade (port of MagLevClosedLoop `CascadedPidController` with `imc_cascade_gains`):
+// position P loop -> velocity -> velocity PI loop -> acceleration -> wrench (mass / inertia, + gravity). Gains per axis
+// by internal model control for the plant m dv/dt = F - c v: closed velocity loop 1 / (lambda s + 1), position loop
+// position_ratio times slower, integral time min(m / c, integral_ratio x lambda) (SIMC). Keys in [control] (6 values
+// x, y, z, roll, pitch, yaw where 6): lambda_s, position_ratio, integral_ratio, damping (N s/m, N m s/rad),
+// imax (integral clamp, m/s^2 or rad/s^2), feedforward (0 / 1: reference velocity and acceleration). Rotation on the
+// world-frame rotation error vector (roll, pitch, yaw for small angles).
+class ImcController : public Controller {
+public:
+    bool configure(const Config& c, const MoverParams& mp, std::string& err) override;
+    void reset() override;
+    void step(const Estimate& e, const Reference& r, float* W) override;
+
+private:
+    MoverParams mp_;
+    bool feedforward_ = false;
+    float gravity_ = 9.81f;
+    float kpos_[6] = {}, kvel_[6] = {}, kint_[6] = {}, imax_[6] = {};   // 1/s, 1/s, 1/s^2 (per unit mass / inertia)
+    float integ_[6] = {}, prev_err_[6] = {};
 };
 
 }  // namespace mlc

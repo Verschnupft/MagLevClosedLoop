@@ -15,6 +15,7 @@
 
 #include "config.hpp"
 #include "factory.hpp"
+#include "motion_profile.hpp"
 #include "network.hpp"
 #include "so3.hpp"
 
@@ -63,6 +64,8 @@ struct MlcHandle {
     // module
     unsigned long long m_counter = 0;
     bool overheat = false;
+    float max_error_mm = 0.f;   // [safety]; 0 = off
+    bool tripped = false;
 
     // buffers, sized in mlc_create
     std::vector<float> hall, uv;
@@ -73,6 +76,7 @@ struct MlcHandle {
 // drives off: the sequence starts again over the tile of the last good position
 static void restart(MlcHandle* h)
 {
+    h->tripped = false;
     h->stages.pose->drives_off();
     h->has_prev = h->has_acting = false;
     h->stages.controller->reset();
@@ -203,6 +207,16 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
     const float* setpos = st.sequence->setpos();
     for (int i = 0; i < 6; ++i) info->setpos[i] = setpos[i];
 
+    // safety (fixed): position error above [safety] max_error_mm -> zero current until the drives are enabled again
+    if (control && h->max_error_mm > 0.f && !h->tripped) {
+        for (int i = 0; i < 3; ++i)
+            if (std::fabs(info->pos[i] - setpos[i]) > h->max_error_mm) {
+                h->tripped = true;
+                h->err = "safety: position error above max_error_mm, zero current until the drives are enabled again";
+            }
+    }
+    if (h->tripped) control = false;
+
     // 6. controller -> wrench -> actuation -> coil currents
     float* uv = h->uv.data();
     bool ok = false;
@@ -214,6 +228,23 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
         ref.p[1] = g.y_m(setpos[1]);
         ref.p[2] = setpos[2] * 0.001f;
         euler_R(&setpos[3], ref.R);
+        const float* setvel = st.sequence->setvel();
+        const float* setacc = st.sequence->setacc();
+        if (setvel && setacc) {   // Euler rates -> world angular rates (the same map for the acceleration: small angles)
+            const float d2r = 3.14159265358979323846f / 180.f;
+            const float cp = std::cos(setpos[4] * d2r), sp = std::sin(setpos[4] * d2r);
+            const float cy = std::cos(setpos[5] * d2r), sy = std::sin(setpos[5] * d2r);
+            const float* src[2] = {setvel, setacc};
+            float* lin[2] = {ref.vel, ref.acc};
+            float* ang[2] = {ref.omega, ref.alpha};
+            for (int k = 0; k < 2; ++k) {
+                for (int i = 0; i < 3; ++i) lin[k][i] = src[k][i] * 0.001f;
+                const float dr = src[k][3] * d2r, dp = src[k][4] * d2r, dy = src[k][5] * d2r;
+                ang[k][0] = cy * cp * dr - sy * dp;
+                ang[k][1] = sy * cp * dr + cy * dp;
+                ang[k][2] = -sp * dr + dy;
+            }
+        }
         st.controller->step(h->est, ref, w.wrench);
         for (int i = 0; i < 6; ++i) w.wrench[i] *= wrench_scale;
         for (int i = 0; i < 3; ++i) {
@@ -262,6 +293,7 @@ MLC_API MlcHandle* mlc_create_with(const char* config_path, const char* override
         if (overrides) c.parse(overrides);
         h->grid.rows = (int)c.num("tiles.rows", 1.f);
         h->grid.cols = (int)c.num("tiles.cols", 1.f);
+        h->max_error_mm = c.num("safety.max_error_mm", 0.f);
         if (h->grid.rows < 1 || h->grid.cols < 1) e = "tiles.rows / tiles.cols must be >= 1";
         else if (!make_stages(c, h->grid, h->mp, h->stages, e) && e.empty()) e = "stage configuration failed";
     }
@@ -298,5 +330,44 @@ MLC_API int mlc_network_infer(MlcHandle* h, const float* in150, float* out8)
 }
 
 MLC_API const char* mlc_last_error(MlcHandle* h) { return h ? h->err.c_str() : "null handle"; }
+
+MLC_API int mlc_sequence_done(MlcHandle* h) { return h && h->stages.sequence->done() ? 1 : 0; }
+
+struct MlcMotion {
+    MotionProfile profile;
+};
+
+MLC_API MlcMotion* mlc_motion_create(const double* max_velocity, const double* max_acceleration, const double* max_jerk,
+                                     const double* pose, char* err, int err_len)
+{
+    std::unique_ptr<MlcMotion> m(new MlcMotion());
+    std::string e;
+    if (!max_velocity || !max_acceleration || !max_jerk || !pose) e = "null argument";
+    else if (m->profile.configure(max_velocity, max_acceleration, max_jerk, e)) m->profile.reset(pose);
+    if (!e.empty()) {
+        if (err && err_len > 0) std::snprintf(err, (size_t)err_len, "%s", e.c_str());
+        return nullptr;
+    }
+    return m.release();
+}
+
+MLC_API void mlc_motion_destroy(MlcMotion* m) { delete m; }
+
+MLC_API int mlc_motion_move_to(MlcMotion* m, const double* target)
+{
+    return m && target && m->profile.move_to(target) ? 0 : -1;
+}
+
+MLC_API int mlc_motion_step(MlcMotion* m, double dt_s, double* pose, double* velocity, double* acceleration)
+{
+    if (!m || !pose || !velocity || !acceleration) return -1;
+    const int moving = m->profile.step(dt_s) ? 1 : 0;
+    for (int i = 0; i < 6; ++i) {
+        pose[i] = m->profile.pose()[i];
+        velocity[i] = m->profile.velocity()[i];
+        acceleration[i] = m->profile.acceleration()[i];
+    }
+    return moving;
+}
 
 }  // extern "C"

@@ -80,3 +80,5 @@ classDiagram
 
 A pose estimation is either self-contained (the template's Gauss-Newton fit with its own filter) or a pose estimator
 with a pose filter. A pose estimator gets its sensor selection; networks need the one they were trained on.
+The sequence gives the reference; a trajectory program plans it with a motion profile, which the host can also use
+alone (`mlc_motion_*`).

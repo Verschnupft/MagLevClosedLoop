@@ -10,14 +10,15 @@ One cycle (`mlc_cycle`). Steps 1, 2 and 7 are fixed; steps 3-6 are exchangeable 
 2. **CoE state machine:** steps each tile's controlword until every tile reports "operation enabled" (4135).
 3. **Compensation:** the coils' own field at the Hall sensors is predicted from the coil command and subtracted (per tile: a tile's coils → its own sensors).
 4. **Pose estimation:** pose and velocity for the controller. The template's: a Gauss-Newton fit of the magnet model to the 24 sensors nearest the mover (CPU; an optional start network gives the start pose) with an EMA velocity filter. Or a pose estimator (pose network) with a filter (low-pass or Kalman).
-5. **Sequence:** rest, lift-off to 4 mm, then hover over the centre of the tile the mover rested on.
-6. **Controller → actuation:** PID → wrench → coil currents (`src/wrench_to_currents.cpp`).
+5. **Sequence:** rest, lift-off to 4 mm, then hover over the centre of the tile the mover rested on. Or a trajectory program (jerk-limited moves, `trajectories/`).
+6. **Controller → actuation:** PID (or IMC cascade) → wrench → coil currents (`src/wrench_to_currents.cpp`). Optional safety: position error above `[safety] max_error_mm` → zero current.
 7. **Drive command:** d / q / phi per coil (q = 1: enable bit), slew limit, coil cap, power limit per tile (140 W, up to 240 W depending on its PSU), alphabeta.
 
 ## Files
 
 ```
 docs/architecture.md           control loop, cycle and class diagrams (keep in line with the code)
+docs/experiments.md            experiment plan (simulation and real system)
 include/maglevctl.h            the API: data areas + functions
 src/maglevctl.cpp              the cycle (steps 1-7), the fixed limits as constants at the top
 src/stages.hpp                 the stage interfaces and their data types
@@ -26,12 +27,14 @@ src/stator_compensation.*      compensation "stator_cascade"
 src/template_pose.*            pose estimation "template" (Gauss-Newton fit + EMA filter)
 src/filtered_pose.*            pose estimation of a pose estimator + filter (incl. the start pose)
 src/network_pose.*             pose estimator "network"
+src/gauss_newton_pose.*        pose estimator "gauss_newton" (the template's fit, exchangeable)
 src/pose_network.*             ONNX pose network + output decoding + metadata (sensor_selection)
 src/sensor_selection.*         sensor selections "tile_window", "nearest"
 src/no_compensation.hpp        compensation "none"
 src/pose_filters.*             filters "low_pass", "kalman"
-src/sequence.*                 sequences "lift_off", "passive"
-src/controller.cpp/.hpp        controller "pid" (position per axis + gravity, attitude), the template's EMA filter
+src/sequence.*                 sequences "lift_off", "passive", "program"
+src/motion_profile.*           trajectory planner: jerk-limited moves (also alone: mlc_motion_*)
+src/controller.cpp/.hpp        controllers "pid" (position per axis + gravity, attitude), "imc"; the template's EMA filter
 src/wrench_to_currents.*       actuation "halbach_dq"
 src/sensor_window.*            50-sensor window nearest a position (for the networks)
 src/gauss_newton.cpp/.hpp      pose fit
@@ -42,6 +45,7 @@ src/apm4330.h                  mover mass, inertia, centre of mass
 src/config.hpp                 reads the config file
 configs/apm4330.ini            config: tile array (rows x cols), pose network file, PID gains
 configs/thesis/                configs of the thesis estimators (networks in data/thesis/)
+trajectories/                  trajectory programs T1-T4 ([sequence] name = program)
 data/apm4330/                  two example pose networks (.onnx)
 twincat/NeuralControl.cpp/.h   the TwinCAT module
 python/maglevctl/              Python bindings, to run the controller in a simulation
@@ -49,6 +53,7 @@ tools/export_onnx.py           PyTorch pose network -> .onnx
 tools/fetch_cuda_headers.sh    downloads the CUDA headers for the build
 tests/smoke.c                  test without hardware
 tools/bench.c                  cycle times without hardware (make bench; or build/bench [-n N] <config.ini> ...)
+tools/hw_info.sh               CPU, GPU, driver and library versions of this machine (for the thesis)
 third_party/nc/                data: magnet model, Hall sensor positions, stator-field model
 third_party/tensorrt, onnxruntime   headers / library
 ```
@@ -89,17 +94,20 @@ cols = 4
 [compensation]
 name = stator_cascade     # default | none (simulation without the coil field in the Hall data)
 [estimator]
-name = template           # template (default: own sensors, own filter) | network
+name = template           # template (default: own sensors, own filter) | network | gauss_newton (iterations = 1, start_iterations = 4)
 network = ../data/thesis/logmlp.onnx   # network: ONNX file, backend = tensorrt | cpu, cuda_graph = 0 | 1,
 start_frames = 400                     #   start pose = mean over this many frames
-[sensors]                 # network: tile_window (default, 50 sensors) | nearest (count = 24); as trained
+[sensors]                 # tile_window (default, 50 sensors) | nearest (count = 24); networks: as trained
 name = tile_window
-[filter]                  # network: low_pass (cutoff_rad_s) | kalman (process_psd, measurement_std, ...)
+[filter]                  # network, gauss_newton: low_pass (cutoff_rad_s) | kalman (process_psd, measurement_std, ...)
 name = kalman
 [sequence]
 name = lift_off           # default | passive (no current; move the mover by hand, the pose is still estimated)
+                          # | program (program = trajectory file; limits in [motion], see configs/apm4330.ini)
 [controller]
-name = pid                # default, gains in [control]
+name = pid                # default, gains in [control] | imc (lambda_s, ...; src/controller.hpp)
+[safety]
+max_error_mm = 0          # > 0: position error above -> zero current until the drives are enabled again
 [actuation]
 name = halbach_dq         # default
 ```
@@ -118,6 +126,8 @@ name = halbach_dq         # default
 | `mlc_cycle(h, &in, &out, &info)` | One cycle. `in` and `out` point to the module's input and output data (per tile, see above), `info` is its info data area. `out` is also an input: it must still hold the command of the previous cycle. |
 | `mlc_network_infer(h, in150, out8)` | Runs the pose network once on one tile's 150 values, to check an exported model. |
 | `mlc_last_error(h)` | Text of the last error. |
+| `mlc_sequence_done(h)` | 1 once a trajectory program has ended. |
+| `mlc_motion_create/move_to/step/destroy` | The trajectory planner alone: jerk-limited moves (see `maglevctl.h`). |
 | `mlc_destroy(h)` | Frees the handle. |
 
 The info area holds:

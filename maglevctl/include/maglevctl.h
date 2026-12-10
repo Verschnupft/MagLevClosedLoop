@@ -31,7 +31,7 @@ extern "C" {
 #define MLC_API __attribute__((visibility("default")))
 #endif
 
-#define MLC_VERSION "3.1.0"
+#define MLC_VERSION "3.2.0"
 
 typedef struct MlcHandle MlcHandle;
 
@@ -83,6 +83,22 @@ MLC_API int mlc_cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcT
 MLC_API int mlc_network_infer(MlcHandle* h, const float* in150, float* out8);
 
 MLC_API const char* mlc_last_error(MlcHandle* h);
+
+/* 1 if a finite sequence ([sequence] name = program) has ended, else 0. */
+MLC_API int mlc_sequence_done(MlcHandle* h);
+
+/* Motion profile alone (the trajectory planner of [sequence] name = program), e.g. for a reference in the TwinCAT
+ * module: straight line from rest to rest with a jerk-limited velocity profile, all axes together. Poses and limits:
+ * 6 values (x, y, z in mm, roll, pitch, yaw in deg; limits per s, s^2, s^3, > 0; x and y: planar magnitude, with the
+ * x limits). create / destroy are not real-time. */
+typedef struct MlcMotion MlcMotion;
+MLC_API MlcMotion* mlc_motion_create(const double* max_velocity, const double* max_acceleration, const double* max_jerk,
+                                     const double* pose, char* err, int err_len);
+MLC_API void mlc_motion_destroy(MlcMotion* m);
+/* Starts a move to target. 0 = ok, -1 = a move still runs (it goes on). */
+MLC_API int mlc_motion_move_to(MlcMotion* m, const double* target);
+/* Advances by dt_s and writes the reference pose, velocity and acceleration. 1 = moving, 0 = at rest, -1 = error. */
+MLC_API int mlc_motion_step(MlcMotion* m, double dt_s, double* pose, double* velocity, double* acceleration);
 
 #ifdef __cplusplus
 }

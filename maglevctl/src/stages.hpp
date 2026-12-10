@@ -42,9 +42,13 @@ struct Estimate {
     float omega[3] = {};                        // rad/s, world frame
 };
 
+// Reference pose; velocity and acceleration (world frame) for the controller's feed-forward, zero if the sequence has
+// none.
 struct Reference {
     float p[3] = {};                            // m, bottom-face centre
     float R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    float vel[3] = {}, acc[3] = {};             // m/s, m/s^2
+    float omega[3] = {}, alpha[3] = {};         // rad/s, rad/s^2
 };
 
 // Raw Hall values -> Hall values of the mover alone: subtracts the field of the coils at the sensors.
@@ -120,6 +124,11 @@ public:
     virtual bool step(const float* pos, float& wrench_scale) = 0;
     // Reference pose, info frame (mm, deg).
     virtual const float* setpos() const = 0;
+    // Its velocity and acceleration (mm/s, deg/s Euler rates; per s^2); nullptr: none.
+    virtual const float* setvel() const { return nullptr; }
+    virtual const float* setacc() const { return nullptr; }
+    // A finite sequence has ended (mlc_sequence_done).
+    virtual bool done() const { return false; }
 };
 
 // Estimate + reference -> desired wrench (world frame: Fx Fy Fz in N with gravity, Tx Ty Tz in N m about the CoM).

@@ -5,6 +5,8 @@
     r = ctl.cycle(hall)                   # one 4 kHz cycle; hall: 150 raw Hall increments per tile (ctl.tiles)
     hall = my_sim.step(r.d, r.q, r.phi)   # the coil command -> the next Hall frame
     ctl.network_infer(x)                  # the configured pose network once (150 of one tile -> 8)
+    ctl.sequence_done()                   # [sequence] name = program has ended
+    m = maglevctl.Motion(v, a, j, pose)   # the motion profile alone: m.move_to(target), m.step(dt)
 
 The library is found at ../../build/libmaglevctl.so (relative to this file) or at $MAGLEVCTL_LIB.
 """
@@ -16,6 +18,11 @@ import numpy as np
 
 STATUS_ENABLED = 4135
 _P = C.POINTER
+
+
+def _library(lib=None):
+    path = lib or os.environ.get("MAGLEVCTL_LIB") or Path(__file__).resolve().parents[2] / "build" / "libmaglevctl.so"
+    return C.CDLL(str(path))
 
 
 class _TcInput(C.Structure):
@@ -46,8 +53,7 @@ class Result:
 class Controller:
     def __init__(self, config, lib=None, overrides=None):
         """overrides: config text read after the file (e.g. "[compensation]\nname = none\n")."""
-        path = lib or os.environ.get("MAGLEVCTL_LIB") or Path(__file__).resolve().parents[2] / "build" / "libmaglevctl.so"
-        self._lib = C.CDLL(str(path))
+        self._lib = _library(lib)
         self._lib.mlc_create.restype = C.c_void_p
         self._lib.mlc_create.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
         self._lib.mlc_create_with.restype = C.c_void_p
@@ -58,6 +64,7 @@ class Controller:
         self._lib.mlc_last_error.restype = C.c_char_p
         self._lib.mlc_last_error.argtypes = [C.c_void_p]
         self._lib.mlc_tiles.argtypes = [C.c_void_p]
+        self._lib.mlc_sequence_done.argtypes = [C.c_void_p]
         err = C.create_string_buffer(1024)
         if overrides:
             self._h = self._lib.mlc_create_with(str(config).encode(), overrides.encode(), err, len(err))
@@ -94,6 +101,10 @@ class Controller:
             raise RuntimeError(f"maglevctl: {self._lib.mlc_last_error(self._h).decode()}")
         return out
 
+    def sequence_done(self):
+        """True once a finite sequence ([sequence] name = program) has ended."""
+        return self._lib.mlc_sequence_done(self._h) == 1
+
     def close(self):
         if getattr(self, "_h", None):
             self._lib.mlc_destroy(self._h)
@@ -101,3 +112,38 @@ class Controller:
 
     def __del__(self):
         self.close()
+
+
+class Motion:
+    """The motion profile alone (mlc_motion_*): 6 limits each (mm, deg per s, s^2, s^3), start pose (mm, deg)."""
+
+    def __init__(self, max_velocity, max_acceleration, max_jerk, pose, lib=None):
+        self._lib = _library(lib)
+        d6 = C.POINTER(C.c_double)
+        self._lib.mlc_motion_create.restype = C.c_void_p
+        self._lib.mlc_motion_create.argtypes = [d6, d6, d6, d6, C.c_char_p, C.c_int]
+        self._lib.mlc_motion_destroy.argtypes = [C.c_void_p]
+        self._lib.mlc_motion_move_to.argtypes = [C.c_void_p, d6]
+        self._lib.mlc_motion_step.argtypes = [C.c_void_p, C.c_double, d6, d6, d6]
+        args = [np.ascontiguousarray(a, np.float64) for a in (max_velocity, max_acceleration, max_jerk, pose)]
+        err = C.create_string_buffer(256)
+        self._h = self._lib.mlc_motion_create(*(a.ctypes.data_as(d6) for a in args), err, len(err))
+        if not self._h:
+            raise RuntimeError(f"maglevctl: {err.value.decode()}")
+        self._out = [np.zeros(6) for _ in range(3)]
+
+    def move_to(self, target):
+        """False while a move still runs."""
+        t = np.ascontiguousarray(target, np.float64)
+        return self._lib.mlc_motion_move_to(self._h, t.ctypes.data_as(C.POINTER(C.c_double))) == 0
+
+    def step(self, dt):
+        """Advances by dt (s). Returns (moving, pose, velocity, acceleration)."""
+        d6 = C.POINTER(C.c_double)
+        moving = self._lib.mlc_motion_step(self._h, dt, *(a.ctypes.data_as(d6) for a in self._out))
+        return moving == 1, *(a.copy() for a in self._out)
+
+    def __del__(self):
+        if getattr(self, "_h", None):
+            self._lib.mlc_motion_destroy(self._h)
+            self._h = None
