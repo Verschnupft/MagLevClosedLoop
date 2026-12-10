@@ -70,10 +70,14 @@ public:
         runtime_.reset();
         if (d_in_) cudaFree(d_in_);
         if (d_out_) cudaFree(d_out_);
+#ifndef MLC_NO_CUDA_GRAPH
+        if (graph_exec_) cudaGraphExecDestroy(graph_exec_);
+        if (graph_) cudaGraphDestroy(graph_);
+#endif
         if (stream_) cudaStreamDestroy(stream_);
     }
 
-    bool load(const std::string& path, std::string& err)
+    bool load(const std::string& path, bool cuda_graph, std::string& err)
     {
         // the engine is built once and stored as <file>.plan; delete that file after changing the .onnx
         std::vector<char> plan;
@@ -99,12 +103,18 @@ public:
         ctx_->setTensorAddress(in_name_.c_str(), d_in_);
         ctx_->setTensorAddress(out_name_.c_str(), d_out_);
         std::vector<float> x(n_in, 0.f), y(n_out);
-        return infer(x.data(), y.data(), err);   // first run (allocates)
+        if (!infer(x.data(), y.data(), err)) return false;   // first run (allocates)
+        return !cuda_graph || capture_graph(x, y, err);
     }
 
     bool infer(const float* in, float* out, std::string& err) override
     {
         cudaMemcpyAsync(d_in_, in, n_in * sizeof(float), cudaMemcpyHostToDevice, stream_);
+#ifndef MLC_NO_CUDA_GRAPH
+        if (graph_exec_) {
+            if (cudaGraphLaunch(graph_exec_, stream_) != cudaSuccess) { err = "CUDA graph launch failed"; return false; }
+        } else
+#endif
         if (!ctx_->enqueueV3(stream_)) { err = "TensorRT enqueue failed"; return false; }
         cudaMemcpyAsync(out, d_out_, n_out * sizeof(float), cudaMemcpyDeviceToHost, stream_);
         if (cudaStreamSynchronize(stream_) != cudaSuccess) { err = "CUDA error"; return false; }
@@ -112,6 +122,33 @@ public:
     }
 
 private:
+    // CUDA graph: the kernels of one enqueueV3 recorded once and started as one launch (saves the CPU launch gaps
+    // between kernels). The copies stay outside (pageable host memory). Checked against a plain run on x.
+    bool capture_graph(const std::vector<float>& x, const std::vector<float>& plain, std::string& err)
+    {
+#ifdef MLC_NO_CUDA_GRAPH
+        err = "cuda_graph = 1, but built with CUDA_GRAPH=0";
+        return false;
+#else
+        const std::string hint = " (set cuda_graph = 0)";
+        if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            err = "CUDA graph capture cannot start" + hint;
+            return false;
+        }
+        const bool enqueued = ctx_->enqueueV3(stream_);
+        const bool captured = cudaStreamEndCapture(stream_, &graph_) == cudaSuccess;
+        if (!enqueued || !captured || cudaGraphInstantiate(&graph_exec_, graph_, 0) != cudaSuccess) {
+            cudaGetLastError();
+            err = "TensorRT enqueue cannot be captured as a CUDA graph" + hint;
+            return false;
+        }
+        std::vector<float> y(n_out);
+        if (!infer(x.data(), y.data(), err)) return false;
+        if (y != plain) { err = "CUDA graph output differs from the plain run" + hint; return false; }
+        return true;
+#endif
+    }
+
     TrtLogger lg_;
     std::unique_ptr<nvinfer1::IRuntime> runtime_;
     std::unique_ptr<nvinfer1::ICudaEngine> engine_;
@@ -119,6 +156,10 @@ private:
     std::string in_name_, out_name_;
     cudaStream_t stream_ = nullptr;
     float *d_in_ = nullptr, *d_out_ = nullptr;
+#ifndef MLC_NO_CUDA_GRAPH
+    cudaGraph_t graph_ = nullptr;
+    cudaGraphExec_t graph_exec_ = nullptr;
+#endif
 };
 
 // ── ONNX Runtime (CPU) ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -188,11 +229,11 @@ private:
 Network::Network() = default;
 Network::~Network() = default;
 
-bool Network::load(const std::string& path, const std::string& backend, std::string& err)
+bool Network::load(const std::string& path, const std::string& backend, bool cuda_graph, std::string& err)
 {
     if (backend == "tensorrt") {
         std::unique_ptr<TrtNet> n(new TrtNet());
-        if (!n->load(path, err)) return false;
+        if (!n->load(path, cuda_graph, err)) return false;
         impl_ = std::move(n);
     } else if (backend == "cpu") {
         std::unique_ptr<OrtNet> n(new OrtNet());

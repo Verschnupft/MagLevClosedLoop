@@ -39,15 +39,31 @@ void EstimateFilter::update(const float* p, const float* R_in, Estimate& e)
     for (int i = 0; i < 9; ++i) e.R[i] = R[i];
 }
 
-void Controller::reset()
+bool PidController::configure(const Config& c, const MoverParams& mp, std::string& err)
+{
+    auto gains = [&](const char* name, AxisGains& g) {
+        const std::string k = std::string("control.") + name;
+        g.kp = c.num(k + "_kp", g.kp);
+        g.kd = c.num(k + "_kd", g.kd);
+        g.ki = c.num(k + "_ki", g.ki);
+        g.imax = c.num(k + "_imax", g.imax);
+    };
+    gains("xy", c_.xy); gains("z", c_.z); gains("roll_pitch", c_.roll_pitch); gains("yaw", c_.yaw);
+    mp_ = mp;
+    dt_ = DT;
+    return true;
+}
+
+void PidController::reset()
 {
     for (int i = 0; i < 3; ++i) integ_[i] = integ_rp_[i] = omega_ref_[i] = 0.f;
     integ_yaw_ = 0.f;
     ref_valid_ = false;
 }
 
-void Controller::step(const Estimate& e, const Reference& r, const ControlParams& c, float* W)
+void PidController::step(const Estimate& e, const Reference& r, float* W)
 {
+    const ControlParams& c = c_;
     const float dt = dt_;
     // position: PID per world axis, + gravity
     for (int i = 0; i < 3; ++i) {

@@ -2,7 +2,7 @@
 // Position: PID per world axis + gravity. Attitude: PID on the rotation error, with separate gains for yaw (rotation
 // about the mover's z axis) and roll / pitch. Gains per unit mass / inertia; wrench = mass / inertia x acceleration.
 #pragma once
-#include "apm4330.h"
+#include "stages.hpp"
 
 namespace mlc {
 
@@ -19,14 +19,7 @@ struct ControlParams {
     float deriv_alpha = 0.1f;   // EMA coefficient of the velocity filters per cycle
 };
 
-// Pose -> filtered velocities. Every cycle, also before lift-off.
-struct Estimate {
-    float p[3] = {};                            // bottom-face centre, m, tile-centred
-    float R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // mover -> world; the quarter turn nearest the previous cycle's
-    float vel[3] = {};                          // m/s
-    float omega[3] = {};                        // rad/s, world frame
-};
-
+// Pose -> filtered velocities (the template's EMA). Every cycle, also before lift-off.
 class EstimateFilter {
 public:
     void configure(float dt, float alpha) { dt_ = dt; alpha_ = alpha; }
@@ -38,18 +31,16 @@ private:
     bool init_ = false;
 };
 
-struct Reference {
-    float p[3] = {};                            // m, tile-centred, bottom-face centre
-    float R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-};
-
-class Controller {
+// [controller] name = pid: the template's PID, gains from [control] (xy_kp, xy_kd, xy_ki, xy_imax, z_..., roll_pitch_...,
+// yaw_...; defaults above).
+class PidController : public Controller {
 public:
-    void configure(const MoverParams& mp, float dt) { mp_ = mp; dt_ = dt; }
-    void reset();
-    void step(const Estimate& e, const Reference& r, const ControlParams& c, float* W);
+    bool configure(const Config& c, const MoverParams& mp, std::string& err) override;
+    void reset() override;
+    void step(const Estimate& e, const Reference& r, float* W) override;
 
 private:
+    ControlParams c_;
     MoverParams mp_;
     float dt_ = 0.00025f;
     float integ_[3] = {}, integ_rp_[3] = {}, integ_yaw_ = 0.f;

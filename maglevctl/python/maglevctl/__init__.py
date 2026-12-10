@@ -44,11 +44,14 @@ class Result:
 
 
 class Controller:
-    def __init__(self, config, lib=None):
+    def __init__(self, config, lib=None, overrides=None):
+        """overrides: config text read after the file (e.g. "[compensation]\nname = none\n")."""
         path = lib or os.environ.get("MAGLEVCTL_LIB") or Path(__file__).resolve().parents[2] / "build" / "libmaglevctl.so"
         self._lib = C.CDLL(str(path))
         self._lib.mlc_create.restype = C.c_void_p
         self._lib.mlc_create.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
+        self._lib.mlc_create_with.restype = C.c_void_p
+        self._lib.mlc_create_with.argtypes = [C.c_char_p, C.c_char_p, C.c_char_p, C.c_int]
         self._lib.mlc_destroy.argtypes = [C.c_void_p]
         self._lib.mlc_cycle.argtypes = [C.c_void_p, C.POINTER(_TcInput), C.POINTER(_TcOutput), C.POINTER(_TcInfo)]
         self._lib.mlc_network_infer.argtypes = [C.c_void_p, C.POINTER(C.c_float), C.POINTER(C.c_float)]
@@ -56,7 +59,10 @@ class Controller:
         self._lib.mlc_last_error.argtypes = [C.c_void_p]
         self._lib.mlc_tiles.argtypes = [C.c_void_p]
         err = C.create_string_buffer(1024)
-        self._h = self._lib.mlc_create(str(config).encode(), err, len(err))
+        if overrides:
+            self._h = self._lib.mlc_create_with(str(config).encode(), overrides.encode(), err, len(err))
+        else:
+            self._h = self._lib.mlc_create(str(config).encode(), err, len(err))
         if not self._h:
             raise RuntimeError(f"maglevctl: {err.value.decode()}")
         self.tiles = n = self._lib.mlc_tiles(self._h)

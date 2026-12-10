@@ -3,23 +3,37 @@
 `libmaglevctl.so` is the controller for the APM4330 mover on one tile or on an array of tiles (e.g. 3 x 4). The
 TwinCAT module calls it once per 4 kHz cycle with its data areas and does nothing else.
 
-One cycle (`mlc_cycle`):
+One cycle (`mlc_cycle`). Steps 1, 2 and 7 are fixed; steps 3-6 are exchangeable stages (abstract classes in
+`src/stages.hpp`, chosen in the config, see "Stages"):
 
 1. **Overheat check:** any drive temperature of any tile above 600 → zero current, drives off, until all are below 500.
 2. **CoE state machine:** steps each tile's controlword until every tile reports "operation enabled" (4135).
-3. **Stator-field compensation:** the coils' own field at the Hall sensors is predicted from the coil command and subtracted (per tile: a tile's coils → its own sensors).
-4. **Pose:** a Gauss-Newton fit of the magnet model to the Hall values of the 24 sensors nearest the mover (any tile), on the CPU. If a pose network is configured, it gives the fit its start pose (ONNX file, run with TensorRT or on the CPU).
-5. **PID → wrench:** rest, lift-off to 4 mm, then hover over the centre of the tile the mover rested on.
-6. **Wrench → coil currents:** **your part**, `src/wrench_to_currents.cpp`. It is a placeholder for now: zero current, nothing lifts.
+3. **Compensation:** the coils' own field at the Hall sensors is predicted from the coil command and subtracted (per tile: a tile's coils → its own sensors).
+4. **Pose estimation:** pose and velocity for the controller. The template's: a Gauss-Newton fit of the magnet model to the 24 sensors nearest the mover (CPU; an optional start network gives the start pose) with an EMA velocity filter. Or a pose estimator (pose network) with a filter (low-pass or Kalman).
+5. **Sequence:** rest, lift-off to 4 mm, then hover over the centre of the tile the mover rested on.
+6. **Controller → actuation:** PID → wrench → coil currents (`src/wrench_to_currents.cpp`).
 7. **Drive command:** d / q / phi per coil (q = 1: enable bit), slew limit, coil cap, power limit per tile (140 W, up to 240 W depending on its PSU), alphabeta.
 
 ## Files
 
 ```
-include/maglevctl.h            the API: data areas + 6 functions
-src/maglevctl.cpp              the cycle (steps 1-7), the limits and the sequence as constants at the top
-src/wrench_to_currents.cpp     YOUR part (step 6); its interface: src/wrench_to_currents.hpp
-src/controller.cpp/.hpp        PID (position per axis + gravity, attitude) and velocity filters
+docs/architecture.md           control loop, cycle and class diagrams (keep in line with the code)
+include/maglevctl.h            the API: data areas + functions
+src/maglevctl.cpp              the cycle (steps 1-7), the fixed limits as constants at the top
+src/stages.hpp                 the stage interfaces and their data types
+src/factory.cpp/.hpp           builds the stages named in the config
+src/stator_compensation.*      compensation "stator_cascade"
+src/template_pose.*            pose estimation "template" (Gauss-Newton fit + EMA filter)
+src/filtered_pose.*            pose estimation of a pose estimator + filter (incl. the start pose)
+src/network_pose.*             pose estimator "network"
+src/pose_network.*             ONNX pose network + output decoding + metadata (sensor_selection)
+src/sensor_selection.*         sensor selections "tile_window", "nearest"
+src/no_compensation.hpp        compensation "none"
+src/pose_filters.*             filters "low_pass", "kalman"
+src/sequence.*                 sequences "lift_off", "passive"
+src/controller.cpp/.hpp        controller "pid" (position per axis + gravity, attitude), the template's EMA filter
+src/wrench_to_currents.*       actuation "halbach_dq"
+src/sensor_window.*            50-sensor window nearest a position (for the networks)
 src/gauss_newton.cpp/.hpp      pose fit
 src/gn_math.hpp                magnet field model used by the fit
 src/network.cpp/.hpp           pose network: TensorRT (GPU) or ONNX Runtime (CPU)
@@ -27,12 +41,14 @@ src/so3.hpp                    rotation helpers
 src/apm4330.h                  mover mass, inertia, centre of mass
 src/config.hpp                 reads the config file
 configs/apm4330.ini            config: tile array (rows x cols), pose network file, PID gains
+configs/thesis/                configs of the thesis estimators (networks in data/thesis/)
 data/apm4330/                  two example pose networks (.onnx)
 twincat/NeuralControl.cpp/.h   the TwinCAT module
 python/maglevctl/              Python bindings, to run the controller in a simulation
 tools/export_onnx.py           PyTorch pose network -> .onnx
 tools/fetch_cuda_headers.sh    downloads the CUDA headers for the build
 tests/smoke.c                  test without hardware
+tools/bench.c                  cycle times without hardware (make bench; or build/bench [-n N] <config.ini> ...)
 third_party/nc/                data: magnet model, Hall sensor positions, stator-field model
 third_party/tensorrt, onnxruntime   headers / library
 ```
@@ -66,6 +82,32 @@ cols = 4
 * **Data areas:** every per-tile field holds its values tile after tile: `hall_sens` 150 per tile, `temps` 6, `statusflag` 1, `psu_input_time_to_shutdown_ms` 1; `d`, `q`, `phi` 24, `alphabeta` 48, `controlword` 1.
 * **Positions** (`pos`, `setpos`): mm from the array's bottom-left corner; for one tile (120, 120) is its centre.
 * **Not modelled across tiles:** near a tile edge the neighbouring tile's coils also reach a sensor; the stator-field compensation only subtracts the tile's own coils.
+
+## Stages
+
+```ini
+[compensation]
+name = stator_cascade     # default | none (simulation without the coil field in the Hall data)
+[estimator]
+name = template           # template (default: own sensors, own filter) | network
+network = ../data/thesis/logmlp.onnx   # network: ONNX file, backend = tensorrt | cpu, cuda_graph = 0 | 1,
+start_frames = 400                     #   start pose = mean over this many frames
+[sensors]                 # network: tile_window (default, 50 sensors) | nearest (count = 24); as trained
+name = tile_window
+[filter]                  # network: low_pass (cutoff_rad_s) | kalman (process_psd, measurement_std, ...)
+name = kalman
+[sequence]
+name = lift_off           # default | passive (no current; move the mover by hand, the pose is still estimated)
+[controller]
+name = pid                # default, gains in [control]
+[actuation]
+name = halbach_dq         # default
+```
+
+`mlc_create` builds the stages from the config (`src/factory.cpp`); the host injects nothing.
+`mlc_create_with(config, overrides, ...)` reads extra config text after the file (the simulation uses it for
+`[compensation] name = none`). A new method: a class that implements the interface in `src/stages.hpp`, its own
+.cpp/.hpp, one line in `src/factory.cpp`, and its object in the Makefile.
 
 ## API (`include/maglevctl.h`)
 
@@ -102,6 +144,7 @@ bool wrench_to_currents(const WtcInput& in, float* uv);       // src/wrench_to_c
 [network]
 file = my_pose.onnx       # relative to the config file; no file = no network
 backend = tensorrt        # tensorrt (GPU) | cpu (ONNX Runtime)
+cuda_graph = 0            # 1: TensorRT runs as one recorded CUDA graph launch (faster); make CUDA_GRAPH=0 removes it
 ```
 
 TensorRT builds an engine from the .onnx on the first start and stores it next to it as `my_pose.onnx.plan`. Delete the

@@ -1,7 +1,8 @@
 """Adapter between MagLevSim and libmaglevctl (`maglevctl/`, the TwinCAT controller). Only this module uses MagLevSim.
 
-The controller gets what the TwinCAT module gives it: raw Hall counts (with the coil field), drives enabled, cool
-drives, the PSU time to shutdown of the simulator. Ground truth is only logged.
+The controller gets what the TwinCAT module gives it: raw Hall counts, drives enabled, cool drives, the PSU time to
+shutdown of the simulator. Ground truth is only logged. Without the coil field in the simulated Hall data
+(`scaling_const_stator = 0`) the controller runs without compensation (config override, `sim_overrides`).
 """
 
 import math
@@ -55,8 +56,16 @@ def to_command(result: maglevctl.Result, tiles: int) -> np.ndarray:
   return np.stack([d, q, angle], axis=-1).reshape(tiles, 24, 3)
 
 
+NO_COMPENSATION = "[compensation]\nname = none\n"
+
+
+def sim_overrides(sim: MagLevSim) -> str | None:
+  """Config overrides that match the simulator: no compensation when its Hall data hold no coil field."""
+  return NO_COMPENSATION if sim.config.scaling_const_stator == 0.0 else None
+
+
 def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg) -> LoopLog:
-  controller = maglevctl.Controller(config)
+  controller = maglevctl.Controller(config, overrides=sim_overrides(sim))
   if controller.tiles != sim.tile_count:
     raise ValueError(f"{config} has {controller.tiles} tiles, the simulator {sim.tile_count}")
   timer = CycleTimer(controller)
@@ -79,13 +88,14 @@ def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg) -> LoopLo
   return LoopLog(**{name: np.stack(values) for name, values in rows.items()}, cycle_ns=np.asarray(timer.ns))
 
 
-def replay(config: Path, hall: np.ndarray, psu_time_to_shutdown_ms: float) -> tuple[np.ndarray, np.ndarray]:
+def replay(config: Path, hall: np.ndarray, psu_time_to_shutdown_ms: float,
+           overrides: str | None = None) -> tuple[np.ndarray, np.ndarray]:
   """Runs a fresh controller on recorded Hall frames in a tight loop. Returns (estimated poses, cycle times in ns).
 
   The controller is deterministic, so the poses equal those of the closed loop; the times are free of the simulator's
   cache and scheduler effects.
   """
-  controller = maglevctl.Controller(config)
+  controller = maglevctl.Controller(config, overrides=overrides)
   timer = CycleTimer(controller)
   poses = np.stack([controller.cycle(frame, psu_time_to_shutdown_ms=psu_time_to_shutdown_ms).pos for frame in hall])
   controller.close()

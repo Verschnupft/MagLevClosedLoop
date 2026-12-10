@@ -12,7 +12,9 @@ class Network {
 public:
     Network();
     ~Network();
-    bool load(const std::string& onnx_path, const std::string& backend /* "tensorrt" | "cpu" */, std::string& err);
+    // cuda_graph (TensorRT only): run the network as one recorded CUDA graph launch; load fails if that is not possible.
+    bool load(const std::string& onnx_path, const std::string& backend /* "tensorrt" | "cpu" */, bool cuda_graph,
+              std::string& err);
     bool infer(const float* in, float* out);
     unsigned in_size() const;
     unsigned out_size() const;

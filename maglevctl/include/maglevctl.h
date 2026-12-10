@@ -68,6 +68,8 @@ typedef struct MlcTcInfo {
 /* Reads the config file and loads the pose network (TensorRT: builds the engine once, takes up to a minute).
  * NULL on error (message in err). */
 MLC_API MlcHandle* mlc_create(const char* config_path, char* err, int err_len);
+/* The same with overrides: config text read after the file, e.g. "[compensation]\nname = none\n" (simulation). */
+MLC_API MlcHandle* mlc_create_with(const char* config_path, const char* overrides, char* err, int err_len);
 MLC_API void mlc_destroy(MlcHandle* h);
 
 /* Number of tiles (rows * cols): the per-tile arrays of MlcTcInput / MlcTcOutput must be sized for it. */
