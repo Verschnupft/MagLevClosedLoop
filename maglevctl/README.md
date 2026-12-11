@@ -4,48 +4,43 @@
 TwinCAT module calls it once per 4 kHz cycle with its data areas and does nothing else.
 
 One cycle (`mlc_cycle`). Steps 1, 2 and 7 are fixed; steps 3-6 are exchangeable stages (abstract classes in
-`src/stages.hpp`, chosen in the config, see "Stages"):
+`src/core/stages.hpp`, chosen in the config, see "Stages"):
 
 1. **Overheat check:** any drive temperature of any tile above 600 → zero current, drives off, until all are below 500.
 2. **CoE state machine:** steps each tile's controlword until every tile reports "operation enabled" (4135).
 3. **Compensation:** the coils' own field at the Hall sensors is predicted from the coil command and subtracted (per tile: a tile's coils → its own sensors).
-4. **Pose estimation:** pose and velocity for the controller. The template's: a Gauss-Newton fit of the magnet model to the 24 sensors nearest the mover (CPU; an optional start network gives the start pose) with an EMA velocity filter. Or a pose estimator (pose network) with a filter (low-pass or Kalman).
-5. **Sequence:** rest, lift-off to 4 mm, then hover over the centre of the tile the mover rested on. Or a trajectory program (jerk-limited moves, `trajectories/`).
-6. **Controller → actuation:** PID (or IMC cascade) → wrench → coil currents (`src/wrench_to_currents.cpp`). Optional safety: position error above `[safety] max_error_mm` → zero current.
+4. **Pose estimation:** pose and velocity for the controller. The template's: a Gauss-Newton fit of the magnet model to the 24 sensors nearest the mover (CPU; an optional start network gives the start pose) with an EMA velocity filter. Or a pose estimator (pose network, or the Gauss-Newton fit on a sensor selection) with a filter (low-pass or Kalman).
+5. **Sequence:** rest, lift-off to 4 mm, then hover over the centre of the tile the mover rested on. Or `external`: the reference the host passes with `mlc_set_reference` (e.g. from the trajectory planner, `../trajectory/`).
+6. **Controller → actuation:** PID (or IMC cascade), optionally + feed-forward → wrench → coil currents (`src/stages/actuation/`).
 7. **Drive command:** d / q / phi per coil (q = 1: enable bit), slew limit, coil cap, power limit per tile (140 W, up to 240 W depending on its PSU), alphabeta.
 
 ## Files
 
 ```
 docs/architecture.md           control loop, cycle and class diagrams (keep in line with the code)
-docs/experiments.md            experiment plan (simulation and real system)
+docs/experiments.md            experiments on the real system
 include/maglevctl.h            the API: data areas + functions
-src/maglevctl.cpp              the cycle (steps 1-7), the fixed limits as constants at the top
-src/stages.hpp                 the stage interfaces and their data types
-src/factory.cpp/.hpp           builds the stages named in the config
-src/stator_compensation.*      compensation "stator_cascade"
-src/template_pose.*            pose estimation "template" (Gauss-Newton fit + EMA filter)
-src/filtered_pose.*            pose estimation of a pose estimator + filter (incl. the start pose)
-src/network_pose.*             pose estimator "network"
-src/gauss_newton_pose.*        pose estimator "gauss_newton" (the template's fit, exchangeable)
-src/pose_network.*             ONNX pose network + output decoding + metadata (sensor_selection)
-src/sensor_selection.*         sensor selections "tile_window", "nearest"
-src/no_compensation.hpp        compensation "none"
-src/pose_filters.*             filters "low_pass", "kalman"
-src/sequence.*                 sequences "lift_off", "passive", "program"
-src/motion_profile.*           trajectory planner: jerk-limited moves (also alone: mlc_motion_*)
-src/controller.cpp/.hpp        controllers "pid" (position per axis + gravity, attitude), "imc"; the template's EMA filter
-src/wrench_to_currents.*       actuation "halbach_dq"
-src/sensor_window.*            50-sensor window nearest a position (for the networks)
-src/gauss_newton.cpp/.hpp      pose fit
-src/gn_math.hpp                magnet field model used by the fit
-src/network.cpp/.hpp           pose network: TensorRT (GPU) or ONNX Runtime (CPU)
-src/so3.hpp                    rotation helpers
-src/apm4330.h                  mover mass, inertia, centre of mass
-src/config.hpp                 reads the config file
+src/core/maglevctl.cpp         the cycle (steps 1-7), the fixed limits as constants at the top
+src/core/stages.hpp            the stage interfaces and their data types
+src/core/factory.cpp/.hpp      builds the stages named in the config
+src/core/config.hpp            reads the config file
+src/core/apm4330.h             mover mass, inertia, centre of mass
+src/stages/                    the exchangeable stages, one folder each (add a method here + one line in the factory)
+  compensation/                compensations "stator_cascade", "none"
+  estimation/closed/           closed pose estimations: "template" (Gauss-Newton fit + EMA filter)
+  estimation/modular/          pose estimation of sensor selection + pose estimator + filter (incl. the start pose)
+    selection/                 sensor selections "tile_window", "nearest"; 50-sensor window for the networks
+    estimator/                 pose estimators "network", "gauss_newton" (the template's fit, exchangeable)
+    filter/                    filters "low_pass", "kalman"
+  sequence/                    sequences "lift_off", "passive", "external"
+  control/                     controllers "pid" (position per axis + gravity, attitude), "imc"; feed-forward "none",
+                               "acceleration"
+  actuation/                   actuation "halbach_dq"
+src/support/                   helpers the stages use
+  network/                     pose network: TensorRT (GPU) or ONNX Runtime (CPU); ONNX metadata + output decoding
+  util/                        pose fit (Gauss-Newton + magnet field model), rotation helpers
 configs/apm4330.ini            config: tile array (rows x cols), pose network file, PID gains
 configs/thesis/                configs of the thesis estimators (networks in data/thesis/)
-trajectories/                  trajectory programs T1-T4 ([sequence] name = program)
 data/apm4330/                  two example pose networks (.onnx)
 twincat/NeuralControl.cpp/.h   the TwinCAT module
 python/maglevctl/              Python bindings, to run the controller in a simulation
@@ -97,25 +92,25 @@ name = stator_cascade     # default | none (simulation without the coil field in
 name = template           # template (default: own sensors, own filter) | network | gauss_newton (iterations = 1, start_iterations = 4)
 network = ../data/thesis/logmlp.onnx   # network: ONNX file, backend = tensorrt | cpu, cuda_graph = 0 | 1,
 start_frames = 400                     #   start pose = mean over this many frames
-[sensors]                 # tile_window (default, 50 sensors) | nearest (count = 24); networks: as trained
+[sensors]                 # tile_window (default: the 50 sensors of the window) | nearest (count = N around the mover); networks: as trained
 name = tile_window
 [filter]                  # network, gauss_newton: low_pass (cutoff_rad_s) | kalman (process_psd, measurement_std, ...)
 name = kalman
 [sequence]
 name = lift_off           # default | passive (no current; move the mover by hand, the pose is still estimated)
-                          # | program (program = trajectory file; limits in [motion], see configs/apm4330.ini)
+                          # | external (reference from the host: mlc_set_reference)
 [controller]
-name = pid                # default, gains in [control] | imc (lambda_s, ...; src/controller.hpp)
-[safety]
-max_error_mm = 0          # > 0: position error above -> zero current until the drives are enabled again
+name = pid                # default, gains in [control] | imc (lambda_s, ...; src/stages/control/controller.hpp)
+[feedforward]
+name = none               # default | acceleration (reference acceleration x mass / inertia)
 [actuation]
 name = halbach_dq         # default
 ```
 
-`mlc_create` builds the stages from the config (`src/factory.cpp`); the host injects nothing.
+`mlc_create` builds the stages from the config (`src/core/factory.cpp`); the host injects nothing.
 `mlc_create_with(config, overrides, ...)` reads extra config text after the file (the simulation uses it for
-`[compensation] name = none`). A new method: a class that implements the interface in `src/stages.hpp`, its own
-.cpp/.hpp, one line in `src/factory.cpp`, and its object in the Makefile.
+`[compensation] name = none`). A new method: a class that implements the interface in `src/core/stages.hpp`, its
+own .cpp/.hpp in the stage's folder under `src/stages/`, and one line in `src/core/factory.cpp` (the Makefile builds every .cpp).
 
 ## API (`include/maglevctl.h`)
 
@@ -126,8 +121,8 @@ name = halbach_dq         # default
 | `mlc_cycle(h, &in, &out, &info)` | One cycle. `in` and `out` point to the module's input and output data (per tile, see above), `info` is its info data area. `out` is also an input: it must still hold the command of the previous cycle. |
 | `mlc_network_infer(h, in150, out8)` | Runs the pose network once on one tile's 150 values, to check an exported model. |
 | `mlc_last_error(h)` | Text of the last error. |
-| `mlc_sequence_done(h)` | 1 once a trajectory program has ended. |
-| `mlc_motion_create/move_to/step/destroy` | The trajectory planner alone: jerk-limited moves (see `maglevctl.h`). |
+| `mlc_set_reference(h, pose, vel, acc)` | Reference for `[sequence] name = external`, from the next cycle on (vel, acc may be NULL; pose NULL: controller off after landing). |
+| `mlc_controlling(h)` | 1 while the controller runs at full wrench: then the host may start its trajectory. |
 | `mlc_destroy(h)` | Frees the handle. |
 
 The info area holds:
@@ -139,7 +134,7 @@ The info area holds:
 ## Your part: wrench → coil currents
 
 ```cpp
-bool wrench_to_currents(const WtcInput& in, float* uv);       // src/wrench_to_currents.cpp
+bool wrench_to_currents(const WtcInput& in, float* uv);       // src/stages/actuation/wrench_to_currents.cpp
 ```
 
 * **In:** `in.wrench` (world frame; N with gravity included, N m about the centre of mass) and the pose: `in.p` (m, centre of the tile array = 0), `in.com`, `in.R`, `in.vel`, `in.omega`; the array: `in.rows`, `in.cols`.

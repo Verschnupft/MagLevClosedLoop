@@ -3,8 +3,9 @@
 
 Without --program: lift-off and hover (the template's sequence); per estimator the per-axis estimation error against
 ground truth and the tracking error while hovering, and the cycle times of `mlc_cycle` in the closed loop and on the
-replayed Hall frames (networks also with ONNX Runtime on the CPU). With --program: the trajectory file
-(maglevctl/trajectories/), errors over the whole controlled part. Logs and a summary go to `outputs/simulation/`.
+replayed Hall frames (networks also with ONNX Runtime on the CPU). With --program: the trajectory planner
+(trajectory/, program file e.g. trajectory/programs/) gives the reference ([sequence] name = external), errors over
+the whole controlled part. Logs and a summary go to `outputs/simulation/`.
 """
 
 import argparse
@@ -17,9 +18,10 @@ import torch
 from maglevsim import MagLevSim, ZeroController
 from maglevsim.config import GridConfig, SimConfig
 
-from maglevctlsim.loop import REPOSITORY_ROOT, pose_error, replay, run, sim_overrides
+from maglevctlsim.loop import REPOSITORY_ROOT, mlctraj, pose_error, replay, run, sim_overrides
 
 THESIS_CONFIGS = REPOSITORY_ROOT / "maglevctl" / "configs" / "thesis"  # <name>.ini, networks also <name>_cpu.ini
+TRAJECTORY_CONFIG = REPOSITORY_ROOT / "trajectory" / "configs" / "beckhoff_default.ini"  # with --program
 ESTIMATORS = (
   "template",  # maglevctl/configs/apm4330.ini: the template's Gauss-Newton fit with its EMA filter
   "gauss_newton", "kf_gauss_newton",
@@ -35,8 +37,8 @@ CURRENT_DYNAMICS = False  # MagLevSim: drive delay and current / eddy-current la
 # Coil field in the simulated Hall data: off (then the controller runs without compensation, loop.sim_overrides); the
 # template's compensation is identified on the hardware and does not match the simulator's coil field model.
 COIL_FIELD_IN_HALL = False
-PROGRAM_MAX_CYCLES = 400000  # with --program: stop 400 cycles after the sequence has ended, at the latest here
-CONTROL_START_CYCLE = 4700  # rest 500 + settle 4000 + wrench ramp 200: the program moves start here
+PROGRAM_MAX_CYCLES = 400000  # with --program: stop 400 cycles after the program has ended, at the latest here
+CONTROL_START_CYCLE = 4700  # rest 500 + settle 4000 + soft start 200: the program starts here
 SIM_DEVICE = None  # None: CUDA when available
 SEED = 0
 AXES = ("x_mm", "y_mm", "z_mm", "roll_deg", "pitch_deg", "yaw_deg")
@@ -58,11 +60,11 @@ def text(t: dict) -> str:
 def overrides_for(args) -> str:
   text = ""
   if args.program:
-    text += f"[sequence]\nname = program\nprogram = {args.program.resolve()}\n"
+    text += "[sequence]\nname = external\n"
   if args.controller:
     text += f"[controller]\nname = {args.controller}\n"
   if args.feedforward:
-    text += "[control]\nfeedforward = 1\n"
+    text += "[feedforward]\nname = acceleration\n"
   for extra in args.set:
     text += extra.replace("\\n", "\n") + "\n"
   return text
@@ -74,7 +76,9 @@ def evaluate(sim: MagLevSim, name: str, stamp: str, args) -> dict:
   start = time.perf_counter()
   overrides = overrides_for(args)
   if args.program:
-    log = run(sim, config, PROGRAM_MAX_CYCLES, INITIAL_POSE_MMDEG, overrides, stop_after_done=400)
+    trajectory = mlctraj.Trajectory(TRAJECTORY_CONFIG, overrides=f"[program]\nfile = {args.program.resolve()}\n")
+    log = run(sim, config, PROGRAM_MAX_CYCLES, INITIAL_POSE_MMDEG, overrides, trajectory, stop_after_done=400)
+    trajectory.close()
     part, label = slice(CONTROL_START_CYCLE, None), f"program {args.program.name}, controlled part"
   else:
     log = run(sim, config, CYCLES, INITIAL_POSE_MMDEG, overrides)
@@ -120,9 +124,9 @@ def evaluate(sim: MagLevSim, name: str, stamp: str, args) -> dict:
 def main() -> None:
   parser = argparse.ArgumentParser()
   parser.add_argument("estimators", nargs="*", default=list(ESTIMATORS))
-  parser.add_argument("--program", type=Path, help="trajectory file ([sequence] name = program)")
+  parser.add_argument("--program", type=Path, help="program file of the trajectory planner")
   parser.add_argument("--controller", choices=("pid", "imc"))
-  parser.add_argument("--feedforward", action="store_true")
+  parser.add_argument("--feedforward", action="store_true", help="[feedforward] name = acceleration")
   parser.add_argument("--set", action="append", default=[], help=r'config text, e.g. "[control]\nlambda_s = ..."')
   parser.add_argument("--tag", default="", help="added to the output file names")
   args = parser.parse_args()

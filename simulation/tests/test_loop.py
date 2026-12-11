@@ -6,7 +6,7 @@ from maglevsim import MagLevSim, ZeroController
 from maglevsim.config import SimConfig
 from maglevsim.geometry import SENSOR_ELEM_OFFSETS, _build_sensor_positions, build_nominal_halbach_mover
 
-from maglevctlsim.loop import REPOSITORY_ROOT, maglevctl, pose_error, run
+from maglevctlsim.loop import REPOSITORY_ROOT, maglevctl, mlctraj, pose_error, run
 
 NC = REPOSITORY_ROOT / "maglevctl" / "third_party" / "nc"
 CONFIG = REPOSITORY_ROOT / "maglevctl" / "configs" / "apm4330.ini"
@@ -77,9 +77,7 @@ def test_thesis_estimators_track_a_lying_mover(sim, name):
   ("[filter]\nname = low_pass\ncutoff_rad_s = 150 150 150 150 150 150\n", "has its own filter"),
   ("[controller]\nname = lqr\n", "unknown controller.name lqr"),
   ("[estimator]\nname = ekf\n", "unknown estimator.name ekf"),
-  ("[sequence]\nname = program\nprogram = missing.txt\n", "sequence.program: cannot read"),
-  ("[sequence]\nname = program\nprogram = ../maglevctl/trajectories/t1_lift_hold_land.txt\n[motion]\nmax_jerk = 1 2\n",
-   "motion.max_jerk: 6 values"),
+  ("[feedforward]\nname = velocity\n", "unknown feedforward.name velocity"),
   ("[controller]\nname = imc\n[control]\nlambda_s = 0 0 0 0 0 0\n", "must be > 0"),
 ])
 def test_bad_stage_configs_are_refused(tmp_path, extra, message):
@@ -105,36 +103,67 @@ def test_a_network_refuses_another_sensor_selection_than_its_training_one():
     maglevctl.Controller(THESIS / "log_mlp.ini", overrides="[sensors]\nname = nearest\ncount = 24\n")
 
 
-TRAJECTORIES = REPOSITORY_ROOT / "maglevctl" / "trajectories"
+def test_only_the_external_sequence_takes_a_reference():
+  controller = maglevctl.Controller(CONFIG)
+  with pytest.raises(RuntimeError, match="takes no reference"):
+    controller.set_reference(np.zeros(6))
+  controller.close()
+  external = maglevctl.Controller(THESIS / "kf_gauss_newton.ini", overrides="[sequence]\nname = external\n"
+                                  "[feedforward]\nname = acceleration\n")
+  external.set_reference(np.zeros(6), np.zeros(6), np.zeros(6))
+  external.set_reference(None)
+  external.close()
+
+
+TRAJECTORY = REPOSITORY_ROOT / "trajectory"
 BECKHOFF = ((100, 100, 5, 5, 5, 90), (200, 200, 20, 20, 20, 180), (1000, 1000, 100, 100, 100, 900))
 
 
-def test_motion_profile_moves_on_a_straight_line_within_the_limits():
+def test_a_move_runs_on_a_straight_line_within_the_limits():
   start, target = np.array([120.0, 120.0, 0.0, 0.0, 0.0, 4.0]), np.array([170.0, 140.0, 4.0, 1.0, -1.0, 0.0])
-  motion = maglevctl.Motion(*BECKHOFF, start)
-  assert motion.move_to(target)
-  assert not motion.move_to(start)  # a move runs
+  trajectory = mlctraj.Trajectory(TRAJECTORY / "configs" / "beckhoff_default.ini", overrides="[program]\nfile =\n")
+  trajectory.start(start)
+  assert trajectory.move_to(target)
+  assert not trajectory.move_to(start)  # a move runs
   dt, poses, velocities, accelerations = 0.00025, [], [], []
   while True:
-    moving, pose, velocity, acceleration = motion.step(dt)
+    state, pose, velocity, acceleration = trajectory.step(dt)
     poses.append(pose), velocities.append(velocity), accelerations.append(acceleration)
-    if not moving:
+    if state == mlctraj.AT_REST:
       break
-  poses, velocities, accelerations = np.array(poses), np.array(velocities), np.array(accelerations)
-  np.testing.assert_array_equal(poses[-1], target)
+  poses = np.array(poses, np.float64)
+  velocities, accelerations = np.array(velocities, np.float64), np.array(accelerations, np.float64)
+  np.testing.assert_allclose(poses[-1], target, atol=1e-5)
   s = (poses - start) / (target - start)  # the same path parameter on every axis: a straight line
-  np.testing.assert_allclose(s, s[:, :1].repeat(6, axis=1), atol=1e-9)
+  np.testing.assert_allclose(s, s[:, :1].repeat(6, axis=1), atol=1e-5)
   jerks = np.diff(accelerations, axis=0) / dt
   for values, limit in zip((velocities, accelerations, jerks), BECKHOFF, strict=True):
     planar = np.hypot(values[:, 0], values[:, 1])
-    assert planar.max() <= limit[0] * (1 + 1e-9)
-    assert (np.abs(values[:, 2:]) <= np.array(limit[2:]) * (1 + 1e-9)).all()
-  assert motion.move_to(start)
+    assert planar.max() <= limit[0] * (1 + 1e-4)
+    assert (np.abs(values[:, 2:]) <= np.array(limit[2:]) * (1 + 1e-4)).all()
+  trajectory.close()
 
 
-@pytest.mark.parametrize("program", sorted(TRAJECTORIES.glob("*.txt")), ids=lambda path: path.stem)
-@pytest.mark.parametrize("controller", ["pid", "imc"])
-def test_trajectory_programs_build(program, controller):
-  maglevctl.Controller(THESIS / "kf_gauss_newton.ini",
-                       overrides=f"[sequence]\nname = program\nprogram = {program}\n[controller]\nname = {controller}\n"
-                       "[control]\nfeedforward = 1\n").close()
+@pytest.mark.parametrize("program", sorted((TRAJECTORY / "programs").glob("*.txt")), ids=lambda path: path.stem)
+def test_programs_end_at_the_start_height_and_land(program):
+  trajectory = mlctraj.Trajectory(TRAJECTORY / "configs" / "beckhoff_default.ini",
+                                  overrides=f"[program]\nfile = {program}\n")
+  start = np.array([124.0, 117.0, 1.0, 0.0, 0.0, 0.0])  # resting 1 mm high
+  trajectory.start(start)
+  for _ in range(4_000_000):
+    state, pose, _, _ = trajectory.step()
+    if state != mlctraj.MOVING:
+      break
+  assert state == mlctraj.LANDED
+  np.testing.assert_allclose(pose, [120.0, 120.0, 1.0, 0.0, 0.0, 0.0], atol=1e-5)
+  trajectory.close()
+
+
+@pytest.mark.parametrize(("extra", "message"), [
+  ("[program]\nfile = missing.txt\n", "program.file: cannot read"),
+  ("[motion]\nmax_jerk = 1 2\n", "motion.max_jerk: 6 values"),
+  ("[motion]\nmax_velocity = 0 0 0 0 0 0\n", "must be > 0"),
+])
+def test_bad_trajectory_configs_are_refused(extra, message):
+  with pytest.raises(RuntimeError, match=message):
+    mlctraj.Trajectory(TRAJECTORY / "configs" / "beckhoff_default.ini", overrides=extra)

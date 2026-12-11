@@ -1,9 +1,9 @@
 # maglevctl architecture
 
 `mlc_cycle` runs one 250 µs cycle. Drive safety is fixed code: overheat check and CoE state machine before, slew
-limit, coil cap and power limit after. Everything in between is a stage: an abstract class in `src/stages.hpp`.
-`mlc_create` builds the implementation named in the config (`[<stage>] name = ...`, `src/factory.cpp`).
-A new method is a new implementation of a stage plus its name in the factory.
+limit, coil cap and power limit after. Everything in between is a stage: an abstract class in `src/core/stages.hpp`.
+`mlc_create` builds the implementation named in the config (`[<stage>] name = ...`, `src/core/factory.cpp`).
+A new method is a new implementation of a stage in its folder under `src/stages/` plus its name in the factory.
 
 ## Control loop
 
@@ -25,7 +25,8 @@ block-beta
 
 `y`: Hall values; `y_c`: Hall values without the coil field; `z`: pose estimate of one frame; `p̂, v̂`: filtered
 pose and velocity; `W`: wrench; `i_dq`: coil currents. The Kalman filter also gets the commanded wrench, the
-compensation the command that drives the coils.
+compensation the command that drives the coils. An optional feed-forward adds a wrench from the reference
+acceleration to `W`.
 
 ## One cycle
 
@@ -56,6 +57,9 @@ classDiagram
     class Controller {
         <<interface>>
     }
+    class Feedforward {
+        <<interface>>
+    }
     class Actuation {
         <<interface>>
     }
@@ -72,13 +76,15 @@ classDiagram
     Stages *-- PoseEstimation
     Stages *-- Sequence
     Stages *-- Controller
+    Stages *-- Feedforward
     Stages *-- Actuation
     PoseEstimation ..> PoseEstimator
     PoseEstimation ..> PoseFilter
     PoseEstimator o-- SensorSelection
 ```
 
-A pose estimation is either self-contained (the template's Gauss-Newton fit with its own filter) or a pose estimator
-with a pose filter. A pose estimator gets its sensor selection; networks need the one they were trained on.
-The sequence gives the reference; a trajectory program plans it with a motion profile, which the host can also use
-alone (`mlc_motion_*`).
+A pose estimation is either closed (`estimation/closed`, e.g. the template's Gauss-Newton fit with its own filter) or
+modular (`estimation/modular`): a pose estimator with a pose filter. A pose estimator gets its sensor selection; networks need the one they were trained on.
+The sequence gives the reference: the template's lift-off, or (`external`) whatever the host passes with
+`mlc_set_reference`. The trajectory planner is a separate library (`../trajectory/`, `mlctraj.h`): the host calls
+both, the controller does not depend on it.

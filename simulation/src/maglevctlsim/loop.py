@@ -1,4 +1,5 @@
-"""Adapter between MagLevSim and libmaglevctl (`maglevctl/`, the TwinCAT controller). Only this module uses MagLevSim.
+"""Adapter between MagLevSim and libmaglevctl (`maglevctl/`, the TwinCAT controller), optionally with the trajectory
+planner libmlctraj (`trajectory/`) as the host would call it. Only this module uses MagLevSim.
 
 The controller gets what the TwinCAT module gives it: raw Hall counts, drives enabled, cool drives, the PSU time to
 shutdown of the simulator. Ground truth is only logged. Without the coil field in the simulated Hall data
@@ -16,9 +17,12 @@ from maglevsim import MagLevSim
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPOSITORY_ROOT / "maglevctl" / "python"))
+sys.path.insert(0, str(REPOSITORY_ROOT / "trajectory" / "python"))
 import maglevctl
+import mlctraj
 
 RAD_PER_PHI_INCR = 2 * math.pi / 65535  # maglevctl: phi = angle / (2 pi) * 65535
+DT_S = 0.00025
 
 
 @dataclass
@@ -65,8 +69,10 @@ def sim_overrides(sim: MagLevSim) -> str | None:
 
 
 def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg, overrides: str = "",
-        stop_after_done: int | None = None) -> LoopLog:
-  """At most `cycles` cycles; with `stop_after_done`, that many more once the sequence has ended (program)."""
+        trajectory: mlctraj.Trajectory | None = None, stop_after_done: int | None = None) -> LoopLog:
+  """At most `cycles` cycles. With `trajectory` (the controller needs [sequence] name = external): started at the
+  estimate once the controller has taken over, its reference goes to `mlc_set_reference` every cycle; with
+  `stop_after_done`, the run ends that many cycles after the program has ended."""
   controller = maglevctl.Controller(config, overrides=(sim_overrides(sim) or "") + overrides or None)
   if controller.tiles != sim.tile_count:
     raise ValueError(f"{config} has {controller.tiles} tiles, the simulator {sim.tile_count}")
@@ -77,10 +83,8 @@ def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg, overrides
 
   command = np.zeros((sim.tile_count, 24, 3))
   rows = {name: [] for name in ("true_pose", "estimated_pose", "reference", "command", "hall")}
-  remaining = None
+  remaining, started = None, False
   for _ in range(cycles):
-    if remaining is None and stop_after_done is not None and controller.sequence_done():
-      remaining = stop_after_done
     if remaining is not None:
       if remaining == 0:
         break
@@ -91,6 +95,15 @@ def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg, overrides
     hall = result.hall_sensor_measurements.detach().cpu().double().numpy().reshape(-1)
     output = controller.cycle(hall, psu_time_to_shutdown_ms=psu_ms)
     command = to_command(output, sim.tile_count)  # acts in the next cycle
+    if trajectory is not None:
+      if not started and controller.controlling():
+        trajectory.start(output.pos)
+        started = True
+      if started:
+        state, pose, velocity, acceleration = trajectory.step(DT_S)
+        controller.set_reference(None if state == mlctraj.LANDED else pose, velocity, acceleration)
+        if remaining is None and stop_after_done is not None and state != mlctraj.MOVING:
+          remaining = stop_after_done
     for name, value in zip(rows, (true_pose, output.pos, output.setpos, command, hall), strict=True):
       rows[name].append(value)
   controller.close()

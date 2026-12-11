@@ -1,5 +1,0 @@
-# T1: lift-off to 4 mm, hold 5 s, land.
-# One target per line: x y (mm, from the centre of the tile the mover rests on), z (mm), roll pitch yaw (deg),
-# hold (s) after the move. [sequence] name = program, program = <this file>. A last line with z = 0 lands.
-0 0 4 0 0 0 5
-0 0 0 0 0 0 0

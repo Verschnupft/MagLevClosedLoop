@@ -8,9 +8,9 @@
  *                   (keep the arrays of `out`: they are also an input)
  *     mlc_destroy(h);                                                       // not real-time
  *
- * One cycle: overheat check -> CoE state machine -> stator-field compensation -> pose (Gauss-Newton fit, started by
- * the pose network if one is configured) -> PID -> wrench -> coil currents (src/wrench_to_currents.cpp) -> d / q /
- * phi with slew limit, coil cap and power limit -> alphabeta.
+ * One cycle: overheat check -> CoE state machine -> stator-field compensation -> pose estimation -> sequence
+ * (reference) -> controller (+ feed-forward) -> wrench -> coil currents (src/wrench_to_currents.cpp) -> d / q / phi
+ * with slew limit, coil cap and power limit -> alphabeta. The stages are chosen in the config (src/factory.hpp).
  *
  * mlc_cycle does no allocation, no file I/O and no locking. Positions: mm from the array's bottom-left corner (one
  * tile: (120, 120) = tile centre), the mover's bottom-face centre. Angles: deg, R = Rz(yaw) Ry(pitch) Rx(roll).
@@ -31,7 +31,7 @@ extern "C" {
 #define MLC_API __attribute__((visibility("default")))
 #endif
 
-#define MLC_VERSION "3.2.0"
+#define MLC_VERSION "3.3.0"
 
 typedef struct MlcHandle MlcHandle;
 
@@ -84,21 +84,14 @@ MLC_API int mlc_network_infer(MlcHandle* h, const float* in150, float* out8);
 
 MLC_API const char* mlc_last_error(MlcHandle* h);
 
-/* 1 if a finite sequence ([sequence] name = program) has ended, else 0. */
-MLC_API int mlc_sequence_done(MlcHandle* h);
+/* Reference for [sequence] name = external (e.g. from the trajectory planner, trajectory/), used from the next
+ * mlc_cycle on: pose x, y, z (mm, info frame), roll, pitch, yaw (deg); vel, acc: per s and s^2 (Euler angle rates),
+ * NULL = zero. pose NULL: the controller switches off (the mover has landed) until the drives are enabled again.
+ * 0 = ok, -1 = the sequence takes no reference. */
+MLC_API int mlc_set_reference(MlcHandle* h, const float* pose, const float* vel, const float* acc);
 
-/* Motion profile alone (the trajectory planner of [sequence] name = program), e.g. for a reference in the TwinCAT
- * module: straight line from rest to rest with a jerk-limited velocity profile, all axes together. Poses and limits:
- * 6 values (x, y, z in mm, roll, pitch, yaw in deg; limits per s, s^2, s^3, > 0; x and y: planar magnitude, with the
- * x limits). create / destroy are not real-time. */
-typedef struct MlcMotion MlcMotion;
-MLC_API MlcMotion* mlc_motion_create(const double* max_velocity, const double* max_acceleration, const double* max_jerk,
-                                     const double* pose, char* err, int err_len);
-MLC_API void mlc_motion_destroy(MlcMotion* m);
-/* Starts a move to target. 0 = ok, -1 = a move still runs (it goes on). */
-MLC_API int mlc_motion_move_to(MlcMotion* m, const double* target);
-/* Advances by dt_s and writes the reference pose, velocity and acceleration. 1 = moving, 0 = at rest, -1 = error. */
-MLC_API int mlc_motion_step(MlcMotion* m, double dt_s, double* pose, double* velocity, double* acceleration);
+/* 1 if the controller ran at full wrench in the last cycle (after rest, settle and the soft start), else 0. */
+MLC_API int mlc_controlling(MlcHandle* h);
 
 #ifdef __cplusplus
 }

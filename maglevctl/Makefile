@@ -22,7 +22,7 @@ ifeq ($(TRT_LIB),)
 $(error TensorRT libraries not found: pip install tensorrt, or make TRT_LIB=<dir with libnvinfer.so.11>)
 endif
 
-CXXFLAGS := -std=c++17 -O3 -fPIC -mavx2 -mfma -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter \
+CXXFLAGS := -std=c++17 -O3 -fPIC -mavx2 -mfma -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter -Isrc -I. \
             -isystem third_party/tensorrt/include -isystem $(CUDA_HOME)/include -isystem $(ORT_HOME)/include
 CUDA_GRAPH ?= 1
 ifeq ($(CUDA_GRAPH),0)
@@ -33,18 +33,18 @@ LDLIBS := -L$(TRT_LIB) -l:libnvinfer.so.11 -l:libnvonnxparser.so.11 -Wl,-rpath,$
           $(CUDA_LIBDIR)/libcudart_static.a -ldl -lrt -lpthread \
           -L$(ORT_HOME)/lib -lonnxruntime -Wl,-rpath,$(ORT_HOME)/lib
 
-OBJS := $(addprefix $(BUILD)/, maglevctl.o factory.o stator_compensation.o template_pose.o filtered_pose.o \
-          network_pose.o gauss_newton_pose.o pose_network.o sensor_selection.o motion_profile.o pose_filters.o sequence.o controller.o wrench_to_currents.o gauss_newton.o network.o \
-          sensor_window.o)
-HDRS := include/maglevctl.h $(wildcard src/*.hpp src/*.h third_party/nc/*.h)
+# Every .cpp below src/ (up to four levels) is part of the library.
+SRCS := $(wildcard src/*/*.cpp src/*/*/*.cpp src/*/*/*/*.cpp src/*/*/*/*/*.cpp)
+OBJS := $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(SRCS))
+HDRS := include/maglevctl.h $(wildcard src/*/*.h* src/*/*/*.h* src/*/*/*/*.h* src/*/*/*/*/*.h* third_party/nc/*.h)
 
 all: $(BUILD)/libmaglevctl.so
 
 $(BUILD)/libmaglevctl.so: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
-$(BUILD)/%.o: src/%.cpp $(HDRS) Makefile
-	@mkdir -p $(BUILD)
+$(BUILD)/obj/%.o: src/%.cpp $(HDRS) Makefile
+	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/smoke: tests/smoke.c $(BUILD)/libmaglevctl.so
