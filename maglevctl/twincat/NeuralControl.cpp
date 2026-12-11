@@ -1,5 +1,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 // NeuralControl.cpp -- TwinCAT module: loads libmaglevctl.so and calls mlc_cycle with its data areas every cycle.
+// Optional: loads the trajectory planner libmlctraj.so (trajectory/) and gives its reference to the controller.
 ///////////////////////////////////////////////////////////////////////////////
 #include "TcPch.h"
 #pragma hdrstop
@@ -18,9 +19,14 @@ extern "C" int dlclose(void* handle) __attribute__((weak));
 #define new DEBUG_NEW
 #endif
 
-// ── edit these two paths ────────────────────────────────────────────────────────────────────────────────────────────
+// ── edit these paths ────────────────────────────────────────────────────────────────────────────────────────────────
 static const char* TCNC_MLC_LIB_PATH = "/path/to/maglevctl/build/libmaglevctl.so";
 static const char* TCNC_MLC_CONFIG = "/path/to/maglevctl/configs/apm4330.ini";
+// Trajectory planner: "" = none (the controller's own sequence). Else the maglevctl config needs [sequence] name =
+// external; the program file is set in the trajectory config ([program] file).
+static const char* TCNC_MLT_LIB_PATH = "";   // e.g. "/path/to/trajectory/build/libmlctraj.so"
+static const char* TCNC_MLT_CONFIG = "";     // e.g. "/path/to/trajectory/configs/beckhoff_default.ini"
+static const double TCNC_DT_S = 0.00025;     // task cycle time, s
 
 // a per-tile field of a data area: scalar (one tile) or array (one entry per tile)
 template <class T> static inline T& tc_at(T& x, int) { return x; }
@@ -30,12 +36,26 @@ typedef MlcHandle* (*mlc_create_t)(const char*, char*, int);
 typedef int (*mlc_tiles_t)(MlcHandle*);
 typedef void (*mlc_destroy_t)(MlcHandle*);
 typedef int (*mlc_cycle_t)(MlcHandle*, const MlcTcInput*, MlcTcOutput*, MlcTcInfo*);
+typedef int (*mlc_set_reference_t)(MlcHandle*, const float*, const float*, const float*);
+typedef int (*mlc_controlling_t)(MlcHandle*);
+typedef MltHandle* (*mlt_create_t)(const char*, char*, int);
+typedef void (*mlt_destroy_t)(MltHandle*);
+typedef int (*mlt_start_t)(MltHandle*, const float*);
+typedef int (*mlt_step_t)(MltHandle*, double, float*, float*, float*);
 
 static void* g_mlc_lib = nullptr;
 static mlc_create_t g_mlc_create = nullptr;
 static mlc_destroy_t g_mlc_destroy = nullptr;
 static mlc_cycle_t g_mlc_cycle = nullptr;
 static mlc_tiles_t g_mlc_tiles = nullptr;
+static mlc_set_reference_t g_mlc_set_reference = nullptr;
+static mlc_controlling_t g_mlc_controlling = nullptr;
+
+static void* g_mlt_lib = nullptr;
+static mlt_create_t g_mlt_create = nullptr;
+static mlt_destroy_t g_mlt_destroy = nullptr;
+static mlt_start_t g_mlt_start = nullptr;
+static mlt_step_t g_mlt_step = nullptr;
 
 static bool LoadMaglevCtl()
 {
@@ -47,7 +67,22 @@ static bool LoadMaglevCtl()
 	g_mlc_destroy = (mlc_destroy_t)dlsym(g_mlc_lib, "mlc_destroy");
 	g_mlc_cycle = (mlc_cycle_t)dlsym(g_mlc_lib, "mlc_cycle");
 	g_mlc_tiles = (mlc_tiles_t)dlsym(g_mlc_lib, "mlc_tiles");
-	return g_mlc_create && g_mlc_destroy && g_mlc_cycle && g_mlc_tiles;
+	g_mlc_set_reference = (mlc_set_reference_t)dlsym(g_mlc_lib, "mlc_set_reference");
+	g_mlc_controlling = (mlc_controlling_t)dlsym(g_mlc_lib, "mlc_controlling");
+	return g_mlc_create && g_mlc_destroy && g_mlc_cycle && g_mlc_tiles && g_mlc_set_reference && g_mlc_controlling;
+}
+
+static bool LoadTrajectory()
+{
+	if (g_mlt_lib) return true;
+	if (!dlopen || !dlsym) return false;
+	g_mlt_lib = dlopen(TCNC_MLT_LIB_PATH, RTLD_NOW);
+	if (!g_mlt_lib) return false;
+	g_mlt_create = (mlt_create_t)dlsym(g_mlt_lib, "mlt_create");
+	g_mlt_destroy = (mlt_destroy_t)dlsym(g_mlt_lib, "mlt_destroy");
+	g_mlt_start = (mlt_start_t)dlsym(g_mlt_lib, "mlt_start");
+	g_mlt_step = (mlt_step_t)dlsym(g_mlt_lib, "mlt_step");
+	return g_mlt_create && g_mlt_destroy && g_mlt_start && g_mlt_step;
 }
 
 static void UnloadMaglevCtl()
@@ -55,6 +90,10 @@ static void UnloadMaglevCtl()
 	if (g_mlc_lib && dlclose) dlclose(g_mlc_lib);
 	g_mlc_lib = nullptr;
 	g_mlc_create = nullptr; g_mlc_destroy = nullptr; g_mlc_cycle = nullptr; g_mlc_tiles = nullptr;
+	g_mlc_set_reference = nullptr; g_mlc_controlling = nullptr;
+	if (g_mlt_lib && dlclose) dlclose(g_mlt_lib);
+	g_mlt_lib = nullptr;
+	g_mlt_create = nullptr; g_mlt_destroy = nullptr; g_mlt_start = nullptr; g_mlt_step = nullptr;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -123,6 +162,8 @@ END_OBJDATAAREA_MAP()
 CNeuralControl::CNeuralControl()
 	: m_Trace(m_TraceLevelMax, m_spSrv)
 	, m_mlc(nullptr)
+	, m_mlt(nullptr)
+	, m_traj(TRAJ_OFF)
 {
 	m_TraceLevelMax = tlAlways;
 	memset(&m_output_dat, 0, sizeof(m_output_dat));
@@ -164,6 +205,28 @@ HRESULT CNeuralControl::SetObjStatePS(PTComInitDataHdr pInitData)
 		m_mlc = nullptr;
 		return E_FAIL;
 	}
+	if (TCNC_MLT_LIB_PATH[0]) {
+		const float zero[6] = {};
+		if (!LoadTrajectory()) {
+			m_Trace.Log(tlError, "NeuralControl: cannot load %s", TCNC_MLT_LIB_PATH);
+			hr = E_FAIL;
+		} else if (!(m_mlt = g_mlt_create(TCNC_MLT_CONFIG, err, (int)sizeof(err)))) {
+			m_Trace.Log(tlError, "NeuralControl: trajectory config %s: %s", TCNC_MLT_CONFIG, err);
+			hr = E_FAIL;
+		} else if (g_mlc_set_reference(m_mlc, zero, nullptr, nullptr) != 0) {
+			// the controller must take a reference (harmless now: its rest phase overwrites it)
+			m_Trace.Log(tlError, "NeuralControl: a trajectory needs [sequence] name = external in %s", TCNC_MLC_CONFIG);
+			hr = E_FAIL;
+		}
+		if (FAILED(hr)) {
+			if (m_mlt) g_mlt_destroy(m_mlt);
+			m_mlt = nullptr;
+			g_mlc_destroy(m_mlc);
+			m_mlc = nullptr;
+			return hr;
+		}
+		m_traj = TRAJ_WAIT;
+	}
 	memset(&m_output_dat, 0, sizeof(m_output_dat));
 	memset(m_d, 0, sizeof(m_d)); memset(m_q, 0, sizeof(m_q)); memset(m_phi, 0, sizeof(m_phi));
 	memset(m_ab, 0, sizeof(m_ab)); memset(m_cw, 0, sizeof(m_cw));
@@ -181,6 +244,9 @@ HRESULT CNeuralControl::SetObjStateSO()
 HRESULT CNeuralControl::SetObjStateOS()
 {
 	RemoveModuleFromCaller();
+	if (m_mlt && g_mlt_destroy) g_mlt_destroy(m_mlt);
+	m_mlt = nullptr;
+	m_traj = TRAJ_OFF;
 	if (m_mlc && g_mlc_destroy) g_mlc_destroy(m_mlc);
 	m_mlc = nullptr;
 	UnloadMaglevCtl();
@@ -213,6 +279,23 @@ HRESULT CNeuralControl::CycleUpdate(ITcTask* ipTask, ITcUnknown* ipCaller, ULONG
 
 	// m_d .. m_cw hold the command sent last cycle (= applied now); mlc_cycle overwrites them with the new one
 	g_mlc_cycle(m_mlc, &m_tc_in, &m_tc_out, &m_tc_info);   // on an error it returns zero current
+
+	// trajectory: starts at the estimate once the controller has taken over; its reference is used from the next
+	// cycle. The program runs once; if the controller stops before the program has landed (drives off, overheat), the
+	// trajectory is dropped and the controller holds the pose it takes over at after the restart.
+	if (m_traj == TRAJ_WAIT && g_mlc_controlling(m_mlc)) {
+		g_mlt_start(m_mlt, m_tc_info.pos);
+		m_traj = TRAJ_RUN;
+	}
+	if (m_traj == TRAJ_RUN) {
+		if (!g_mlc_controlling(m_mlc)) m_traj = TRAJ_DONE;
+		else {
+			float pose[6], vel[6], acc[6];
+			const int state = g_mlt_step(m_mlt, TCNC_DT_S, pose, vel, acc);
+			g_mlc_set_reference(m_mlc, state == MLT_LANDED ? nullptr : pose, vel, acc);
+			if (state == MLT_LANDED) m_traj = TRAJ_DONE;
+		}
+	}
 
 	// library -> output and info data areas
 	for (int i = 0; i < 24 * TCNC_TILES; ++i) {
