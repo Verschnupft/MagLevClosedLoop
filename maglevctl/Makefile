@@ -1,5 +1,6 @@
 # maglevctl -- build
-#   make          build/libmaglevctl.so (pose networks with TensorRT on the GPU and ONNX Runtime on the CPU)
+#   make          build/libmaglevctl.so: the controller (include/maglevctl.h; pose networks with TensorRT on the GPU and
+#                 ONNX Runtime on the CPU) and the trajectory planner (include/maglevtraj.h)
 #   make test     smoke test (tests/smoke.c)
 #   make bench    cycle times of BENCH_CONFIGS (tools/bench.c; default: the template and the thesis TensorRT configs)
 #   make clean
@@ -36,7 +37,7 @@ LDLIBS := -L$(TRT_LIB) -l:libnvinfer.so.11 -l:libnvonnxparser.so.11 -Wl,-rpath,$
 # Every .cpp below src/ (up to four levels) is part of the library.
 SRCS := $(wildcard src/*/*.cpp src/*/*/*.cpp src/*/*/*/*.cpp src/*/*/*/*/*.cpp)
 OBJS := $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(SRCS))
-HDRS := include/maglevctl.h $(wildcard src/*/*.h* src/*/*/*.h* src/*/*/*/*.h* src/*/*/*/*/*.h* third_party/nc/*.h)
+HDRS := include/maglevctl.h include/maglevtraj.h $(wildcard src/*/*.h* src/*/*/*.h* src/*/*/*/*.h* src/*/*/*/*/*.h* third_party/nc/*.h)
 
 all: $(BUILD)/libmaglevctl.so
 

@@ -9,8 +9,8 @@ from maglevsim.config import SimConfig
 from maglevctlsim.loop import DT_S, REPOSITORY_ROOT, maglevctl, maglevtraj, sim_overrides, to_command
 
 CONTROLLER_CONFIG = REPOSITORY_ROOT / "maglevctl" / "configs" / "apm4330.ini"
-TRAJECTORY_CONFIG = REPOSITORY_ROOT / "maglevtraj" / "configs" / "beckhoff_default.ini"
-PROGRAM = REPOSITORY_ROOT / "maglevtraj" / "programs" / "hover.txt"
+TRAJECTORY_CONFIG = REPOSITORY_ROOT / "maglevctl" / "configs" / "trajectory" / "beckhoff_default.ini"
+PROGRAM = TRAJECTORY_CONFIG.parent / "programs" / "hover.txt"
 START_POSE = (124.0, 117.0, 0.0, 0.0, 0.0, 4.0)  # mm, deg: lying a few mm / deg off the tile centre
 HOVER_CYCLES = 2000  # after the lift-off
 

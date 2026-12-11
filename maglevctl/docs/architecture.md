@@ -2,6 +2,10 @@
 
 For developers and coding agents. Usage, build and API: `../README.md`.
 
+The library has two independent parts: the controller (`include/maglevctl.h`, `src/core`, `src/stages`,
+`src/support`) and the trajectory planner (`include/maglevtraj.h`, `src/trajectory`). Neither includes the other; the
+host couples them (`mlc_set_reference`). The rest of this page is about the controller.
+
 `mlc_cycle` runs one 250 µs cycle. Drive safety and the start-up are fixed code (`src/core/maglevctl.cpp`); the
 methods in between are stages: abstract classes in `src/core/stages.hpp`, built by name from the config
 (`[<stage>] name = ...`) in `src/core/factory.cpp`. The reference comes only from the host (`mlc_set_reference`).
@@ -13,7 +17,7 @@ block-beta
     columns 9
     space:4 FF["Feed-forward"] space:4
     space:9
-    HOST["Host reference<br/>(e.g. maglevtraj)"] space SUM(("Σ")) space CTL["Controller"] space ADD(("+")) space ACT["Actuation"]
+    HOST["Host reference<br/>(e.g. trajectory planner)"] space SUM(("Σ")) space CTL["Controller"] space ADD(("+")) space ACT["Actuation"]
     space:9
     space:2 FIL["Pose filter"] space EST["Pose estimator"] space CMP["Compensation"] space PM["Planar motor"]
     HOST -- "p_ref, v_ref" --> SUM
@@ -98,7 +102,8 @@ networks need the one they were trained on (ONNX metadata `sensor_selection`).
 ## Code layout
 
 ```
-include/maglevctl.h            the C API: data areas + functions (the only interface outward)
+include/maglevctl.h            the controller's C API: data areas + functions (the only interface outward)
+include/maglevtraj.h           the trajectory planner's C API
 src/core/                      fixed: maglevctl.cpp (cycle, start-up, drive limits as constants at the top),
                                stages.hpp (stage interfaces, data types), factory.cpp (config -> stages), config.hpp,
                                apm4330.h (mover mass, inertia, centre of mass)
@@ -111,7 +116,11 @@ src/stages/<stage>/            the exchangeable implementations, one folder per 
   actuation/                   "halbach_dq" (wrench -> coil currents)
 src/support/                   helpers: network/ (the only place with TensorRT / ONNX Runtime), util/ (Gauss-Newton
                                fit, magnet field model, rotations)
-configs/                       apm4330.ini (template, defaults), thesis/ (thesis estimators; networks in data/thesis/)
+src/trajectory/                the trajectory planner (namespace mlt): motion_profile (one jerk-limited move),
+                               program (targets of the program file), maglevtraj.cpp (C API)
+configs/                       apm4330.ini (template, defaults), thesis/ (thesis estimators; networks in data/thesis/),
+                               trajectory/ (planner limits and programs)
+python/                        bindings for the simulation: maglevctl/ (controller), maglevtraj/ (planner)
 tests/smoke.c, tools/bench.c   test and cycle times without hardware
 third_party/nc/                magnet model, Hall sensor positions, stator-field model
 ```
@@ -120,10 +129,10 @@ third_party/nc/                magnet model, Hall sensor positions, stator-field
 
 - A new method: a class implementing the interface in `stages.hpp`, its own .cpp/.hpp in its stage folder, one line
   in `factory.cpp` (the Makefile builds every .cpp). A stage does not include another concrete stage.
-- Style of the template: C++17, 4 spaces, `namespace mlc`, no exceptions (`bool` + error text), config in `.ini`,
+- Style of the template: C++17, 4 spaces, `namespace mlc` (planner: `mlt`), no exceptions (`bool` + error text), config in `.ini`,
   only the C API outward, no warnings. Per cycle: no allocation, no file I/O, no locks.
 - The template estimator stays a closed, bit-exact reference. GPU only through TensorRT; keep the networks' precision.
-- Keep this file and the API table in `../README.md` in line with the code.
+- Keep this file and the API tables in `../README.md` in line with the code.
 
 Actuation interface (`Actuation::compute`, the student's part in the template): in `WtcInput` the wrench (world frame,
 N with gravity, N m about the CoM) and the pose (`p` in m, centre of the tile array = 0, `com`, `R`, `vel`, `omega`,

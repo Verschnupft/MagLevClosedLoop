@@ -96,13 +96,13 @@ def test_start_up_holds_the_estimate_then_takes_the_host_reference_and_lands(sim
   controller.close()
 
 
-TRAJECTORY = REPOSITORY_ROOT / "maglevtraj"
+TRAJECTORY = REPOSITORY_ROOT / "maglevctl" / "configs" / "trajectory"
 BECKHOFF = ((100, 100, 5, 5, 5, 90), (200, 200, 20, 20, 20, 180), (1000, 1000, 100, 100, 100, 900))
 
 
 def test_a_move_runs_on_a_straight_line_within_the_limits():
   start, target = np.array([120.0, 120.0, 0.0, 0.0, 0.0, 4.0]), np.array([170.0, 140.0, 4.0, 1.0, -1.0, 0.0])
-  trajectory = maglevtraj.Trajectory(TRAJECTORY / "configs" / "beckhoff_default.ini", overrides="[program]\nfile =\n")
+  trajectory = maglevtraj.Trajectory(TRAJECTORY / "beckhoff_default.ini", overrides="[program]\nfile =\n")
   trajectory.start(start)
   assert trajectory.move_to(target)
   assert not trajectory.move_to(start)  # a move runs
@@ -127,7 +127,7 @@ def test_a_move_runs_on_a_straight_line_within_the_limits():
 
 @pytest.mark.parametrize("program", sorted((TRAJECTORY / "programs").glob("t*.txt")), ids=lambda path: path.stem)
 def test_programs_end_at_the_start_height_and_land(program):
-  trajectory = maglevtraj.Trajectory(TRAJECTORY / "configs" / "beckhoff_default.ini",
+  trajectory = maglevtraj.Trajectory(TRAJECTORY / "beckhoff_default.ini",
                                   overrides=f"[program]\nfile = {program}\n")
   start = np.array([124.0, 117.0, 1.0, 0.0, 0.0, 0.0])  # resting 1 mm high
   trajectory.start(start)

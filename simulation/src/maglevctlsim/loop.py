@@ -1,5 +1,5 @@
-"""Adapter between MagLevSim and libmaglevctl (`maglevctl/`, the TwinCAT controller), optionally with the trajectory
-planner libmaglevtraj (`maglevtraj/`) as the host would call it. Only this module uses MagLevSim.
+"""Adapter between MagLevSim and libmaglevctl (`maglevctl/`, the TwinCAT controller), optionally with its trajectory
+planner (`maglevtraj`, same library) as the host would call it. Only this module uses MagLevSim.
 
 The controller gets what the TwinCAT module gives it: raw Hall counts, drives enabled, cool drives, the PSU time to
 shutdown of the simulator. Ground truth is only logged. Without the coil field in the simulated Hall data
@@ -17,7 +17,6 @@ from maglevsim import MagLevSim
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPOSITORY_ROOT / "maglevctl" / "python"))
-sys.path.insert(0, str(REPOSITORY_ROOT / "maglevtraj" / "python"))
 import maglevctl
 import maglevtraj
 

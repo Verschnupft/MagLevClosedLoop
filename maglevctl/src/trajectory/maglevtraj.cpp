@@ -1,4 +1,4 @@
-#include "../include/maglevtraj.h"
+#include "include/maglevtraj.h"
 
 #include <cstdio>
 #include <memory>

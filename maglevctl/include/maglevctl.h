@@ -12,7 +12,8 @@
  * One cycle: overheat check -> CoE state machine -> stator-field compensation -> pose estimation -> start-up (rest,
  * settle, soft start) -> controller (+ feed-forward) -> wrench -> coil currents -> d / q / phi with slew limit, coil
  * cap and power limit -> alphabeta. The stages are chosen in the config (src/core/factory.hpp). The reference comes
- * from the host (e.g. the trajectory planner ../maglevtraj); without one the controller holds the pose it took over at.
+ * from the host (e.g. the trajectory planner of this library, include/maglevtraj.h); without one the controller holds
+ * the pose it took over at.
  *
  * mlc_cycle does no allocation, no file I/O and no locking. Positions: mm from the array's bottom-left corner (one
  * tile: (120, 120) = tile centre), the mover's bottom-face centre. Angles: deg, R = Rz(yaw) Ry(pitch) Rx(roll).

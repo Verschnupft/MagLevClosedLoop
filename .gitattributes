@@ -1,4 +1,3 @@
 # Built and run in WSL: keep LF in the working copy (CRLF breaks the Makefile and shell scripts)
 maglevctl/** text=auto eol=lf
 simulation/** text=auto eol=lf
-maglevtraj/** text=auto eol=lf

@@ -1,6 +1,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 // NeuralControl.cpp -- TwinCAT module: loads libmaglevctl.so and calls mlc_cycle with its data areas every cycle.
-// Optional: loads the trajectory planner libmaglevtraj.so (maglevtraj/) and gives its reference to the controller.
+// Optional: runs the trajectory planner of the same library (maglevtraj.h) and gives its reference to the controller.
 ///////////////////////////////////////////////////////////////////////////////
 #include "TcPch.h"
 #pragma hdrstop
@@ -22,10 +22,9 @@ extern "C" int dlclose(void* handle) __attribute__((weak));
 // ── edit these paths ────────────────────────────────────────────────────────────────────────────────────────────────
 static const char* TCNC_MLC_LIB_PATH = "/path/to/maglevctl/build/libmaglevctl.so";
 static const char* TCNC_MLC_CONFIG = "/path/to/maglevctl/configs/apm4330.ini";
-// Trajectory planner: "" = none (the controller holds the pose it takes over at). The program file is set in the
-// trajectory config ([program] file).
-static const char* TCNC_MLT_LIB_PATH = "";   // e.g. "/path/to/maglevtraj/build/libmaglevtraj.so"
-static const char* TCNC_MLT_CONFIG = "";     // e.g. "/path/to/maglevtraj/configs/beckhoff_default.ini"
+// Trajectory planner config: "" = none (the controller holds the pose it takes over at). The program file is set in
+// it ([program] file).
+static const char* TCNC_MLT_CONFIG = "";     // e.g. "/path/to/maglevctl/configs/trajectory/beckhoff_default.ini"
 static const double TCNC_DT_S = 0.00025;     // task cycle time, s
 
 // a per-tile field of a data area: scalar (one tile) or array (one entry per tile)
@@ -51,7 +50,6 @@ static mlc_tiles_t g_mlc_tiles = nullptr;
 static mlc_set_reference_t g_mlc_set_reference = nullptr;
 static mlc_state_t g_mlc_state = nullptr;
 
-static void* g_mlt_lib = nullptr;
 static mlt_create_t g_mlt_create = nullptr;
 static mlt_destroy_t g_mlt_destroy = nullptr;
 static mlt_start_t g_mlt_start = nullptr;
@@ -72,16 +70,13 @@ static bool LoadMaglevCtl()
 	return g_mlc_create && g_mlc_destroy && g_mlc_cycle && g_mlc_tiles && g_mlc_set_reference && g_mlc_state;
 }
 
-static bool LoadTrajectory()
+static bool LoadTrajectory()   // from the already loaded libmaglevctl.so
 {
-	if (g_mlt_lib) return true;
-	if (!dlopen || !dlsym) return false;
-	g_mlt_lib = dlopen(TCNC_MLT_LIB_PATH, RTLD_NOW);
-	if (!g_mlt_lib) return false;
-	g_mlt_create = (mlt_create_t)dlsym(g_mlt_lib, "mlt_create");
-	g_mlt_destroy = (mlt_destroy_t)dlsym(g_mlt_lib, "mlt_destroy");
-	g_mlt_start = (mlt_start_t)dlsym(g_mlt_lib, "mlt_start");
-	g_mlt_step = (mlt_step_t)dlsym(g_mlt_lib, "mlt_step");
+	if (!g_mlc_lib) return false;
+	g_mlt_create = (mlt_create_t)dlsym(g_mlc_lib, "mlt_create");
+	g_mlt_destroy = (mlt_destroy_t)dlsym(g_mlc_lib, "mlt_destroy");
+	g_mlt_start = (mlt_start_t)dlsym(g_mlc_lib, "mlt_start");
+	g_mlt_step = (mlt_step_t)dlsym(g_mlc_lib, "mlt_step");
 	return g_mlt_create && g_mlt_destroy && g_mlt_start && g_mlt_step;
 }
 
@@ -91,8 +86,6 @@ static void UnloadMaglevCtl()
 	g_mlc_lib = nullptr;
 	g_mlc_create = nullptr; g_mlc_destroy = nullptr; g_mlc_cycle = nullptr; g_mlc_tiles = nullptr;
 	g_mlc_set_reference = nullptr; g_mlc_state = nullptr;
-	if (g_mlt_lib && dlclose) dlclose(g_mlt_lib);
-	g_mlt_lib = nullptr;
 	g_mlt_create = nullptr; g_mlt_destroy = nullptr; g_mlt_start = nullptr; g_mlt_step = nullptr;
 }
 
@@ -205,9 +198,9 @@ HRESULT CNeuralControl::SetObjStatePS(PTComInitDataHdr pInitData)
 		m_mlc = nullptr;
 		return E_FAIL;
 	}
-	if (TCNC_MLT_LIB_PATH[0]) {
+	if (TCNC_MLT_CONFIG[0]) {
 		if (!LoadTrajectory()) {
-			m_Trace.Log(tlError, "NeuralControl: cannot load %s", TCNC_MLT_LIB_PATH);
+			m_Trace.Log(tlError, "NeuralControl: %s has no trajectory planner (mlt_*)", TCNC_MLC_LIB_PATH);
 			hr = E_FAIL;
 		} else if (!(m_mlt = g_mlt_create(TCNC_MLT_CONFIG, err, (int)sizeof(err)))) {
 			m_Trace.Log(tlError, "NeuralControl: trajectory config %s: %s", TCNC_MLT_CONFIG, err);

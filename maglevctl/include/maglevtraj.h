@@ -1,8 +1,8 @@
 /* maglevtraj -- trajectory planner for the MagLev mover: reference pose, velocity and acceleration per cycle, from a
- * program file of targets (jerk-limited moves on straight lines). Independent of the controller: the host gives its
- * output to the controller (maglevctl: mlc_set_reference).
+ * program file of targets (jerk-limited moves on straight lines). Part of libmaglevctl.so (src/trajectory/), but
+ * independent of the controller: the host gives its output to the controller (mlc_set_reference).
  *
- *     MltHandle* t = mlt_create("configs/beckhoff_default.ini", err, sizeof err);   // not real-time
+ *     MltHandle* t = mlt_create("configs/trajectory/beckhoff_default.ini", err, sizeof err);   // not real-time
  *     once the controller is ready (mlc_state == MLC_STATE_READY):  mlt_start(t, info.pos);
  *     every cycle:  state = mlt_step(t, 0.00025, pose, vel, acc);
  *                   mlc_set_reference(h, state == MLT_LANDED ? NULL : pose, vel, acc);
