@@ -13,11 +13,9 @@ dist/
 
 # libonnxruntime.so (23 MB, Linux) of the supervisor's package; extract it from maglevctl_student.tar.gz
 /maglevctl/third_party/onnxruntime/lib/
-# ONNX files of the thesis networks (80 MB): simulation/export_networks.py writes them from checkpoints/
-/maglevctl/data/thesis/
 
-# Generated run output
-/outputs/
+# Our thesis experiments and run outputs (local only)
+/experiments/
 
 # Local editor and agent state
 .vscode/*

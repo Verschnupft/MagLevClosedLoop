@@ -6,11 +6,13 @@
  *     n = mlc_tiles(h);  MlcTcInput / MlcTcOutput point to arrays sized for n tiles (see below)
  *     every cycle:  copy the input data area to `in`;  mlc_cycle(h, &in, &out, &info);  send `out`
  *                   (keep the arrays of `out`: they are also an input)
+ *                   once mlc_state(h) == MLC_STATE_READY: mlc_set_reference(h, pose, vel, acc)
  *     mlc_destroy(h);                                                       // not real-time
  *
- * One cycle: overheat check -> CoE state machine -> stator-field compensation -> pose estimation -> sequence
- * (reference) -> controller (+ feed-forward) -> wrench -> coil currents (src/wrench_to_currents.cpp) -> d / q / phi
- * with slew limit, coil cap and power limit -> alphabeta. The stages are chosen in the config (src/factory.hpp).
+ * One cycle: overheat check -> CoE state machine -> stator-field compensation -> pose estimation -> start-up (rest,
+ * settle, soft start) -> controller (+ feed-forward) -> wrench -> coil currents -> d / q / phi with slew limit, coil
+ * cap and power limit -> alphabeta. The stages are chosen in the config (src/core/factory.hpp). The reference comes
+ * from the host (e.g. the trajectory planner ../maglevtraj); without one the controller holds the pose it took over at.
  *
  * mlc_cycle does no allocation, no file I/O and no locking. Positions: mm from the array's bottom-left corner (one
  * tile: (120, 120) = tile centre), the mover's bottom-face centre. Angles: deg, R = Rz(yaw) Ry(pitch) Rx(roll).
@@ -31,7 +33,7 @@ extern "C" {
 #define MLC_API __attribute__((visibility("default")))
 #endif
 
-#define MLC_VERSION "3.3.0"
+#define MLC_VERSION "4.0.0"
 
 typedef struct MlcHandle MlcHandle;
 
@@ -84,14 +86,22 @@ MLC_API int mlc_network_infer(MlcHandle* h, const float* in150, float* out8);
 
 MLC_API const char* mlc_last_error(MlcHandle* h);
 
-/* Reference for [sequence] name = external (e.g. from the trajectory planner, trajectory/), used from the next
- * mlc_cycle on: pose x, y, z (mm, info frame), roll, pitch, yaw (deg); vel, acc: per s and s^2 (Euler angle rates),
- * NULL = zero. pose NULL: the controller switches off (the mover has landed) until the drives are enabled again.
- * 0 = ok, -1 = the sequence takes no reference. */
+/* Reference from the host, used from the next mlc_cycle on: pose x, y, z (mm, info frame), roll, pitch, yaw (deg);
+ * vel, acc: per s and s^2 (Euler angle rates), NULL = zero. Until the controller takes over (MLC_STATE_RAMP) the
+ * reference follows the estimate; set it from MLC_STATE_READY on, starting at info.pos. pose NULL: the controller
+ * switches off (the mover has landed) until the drives are enabled again. 0 = ok. */
 MLC_API int mlc_set_reference(MlcHandle* h, const float* pose, const float* vel, const float* acc);
 
-/* 1 if the controller ran at full wrench in the last cycle (after rest, settle and the soft start), else 0. */
-MLC_API int mlc_controlling(MlcHandle* h);
+/* State after the last mlc_cycle. */
+#define MLC_STATE_DISABLED 0   /* drives not enabled (CoE start-up), zero current */
+#define MLC_STATE_SETTLING 1   /* rest and settle (4500 cycles), zero current; the reference follows the estimate */
+#define MLC_STATE_RAMP 2       /* soft start: the controller holds the pose it took over at */
+#define MLC_STATE_READY 3      /* controlling at full wrench: the host may give its reference */
+#define MLC_STATE_LANDED 4     /* switched off by mlc_set_reference(pose NULL) */
+#define MLC_STATE_PASSIVE 5    /* [control] enabled = 0: never controls, estimates only */
+#define MLC_STATE_OVERHEAT 6   /* a drive is too hot: zero current, drives off */
+#define MLC_STATE_ERROR 7      /* mlc_cycle failed (mlc_last_error) */
+MLC_API int mlc_state(MlcHandle* h);
 
 #ifdef __cplusplus
 }

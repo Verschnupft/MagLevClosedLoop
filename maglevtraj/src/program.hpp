@@ -1,4 +1,4 @@
-// The program of targets (see include/mlctraj.h): one MotionProfile move per target, then its hold time.
+// The program of targets (see include/maglevtraj.h): one MotionProfile move per target, then its hold time.
 #pragma once
 
 #include <array>

@@ -1,11 +1,11 @@
-"""Python bindings for libmlctraj.so (the trajectory planner, include/mlctraj.h).
+"""Python bindings for libmaglevtraj.so (the trajectory planner, include/maglevtraj.h).
 
-    import mlctraj
-    t = mlctraj.Trajectory("configs/beckhoff_default.ini")
+    import maglevtraj
+    t = maglevtraj.Trajectory("configs/beckhoff_default.ini")
     t.start(pose)                            # the mover at rest, e.g. the estimate when the controller has taken over
     state, pose, vel, acc = t.step(0.00025)  # every cycle; state: AT_REST, MOVING, LANDED
 
-The library is found at ../../build/libmlctraj.so (relative to this file) or at $MLCTRAJ_LIB.
+The library is found at ../../build/libmaglevtraj.so (relative to this file) or at $MAGLEVTRAJ_LIB.
 """
 import ctypes as C
 import os
@@ -20,7 +20,7 @@ _F6 = C.POINTER(C.c_float)
 class Trajectory:
     def __init__(self, config, overrides=None, lib=None):
         """overrides: config text read after the file (e.g. "[program]\nfile = t1.txt\n")."""
-        path = lib or os.environ.get("MLCTRAJ_LIB") or Path(__file__).resolve().parents[2] / "build" / "libmlctraj.so"
+        path = lib or os.environ.get("MAGLEVTRAJ_LIB") or Path(__file__).resolve().parents[2] / "build" / "libmaglevtraj.so"
         self._lib = C.CDLL(str(path))
         self._lib.mlt_create_with.restype = C.c_void_p
         self._lib.mlt_create_with.argtypes = [C.c_char_p, C.c_char_p, C.c_char_p, C.c_int]
@@ -32,7 +32,7 @@ class Trajectory:
         self._h = self._lib.mlt_create_with(str(config).encode(), overrides.encode() if overrides else None, err,
                                             len(err))
         if not self._h:
-            raise RuntimeError(f"mlctraj: {err.value.decode()}")
+            raise RuntimeError(f"maglevtraj: {err.value.decode()}")
         self._out = [np.zeros(6, np.float32) for _ in range(3)]
 
     def start(self, pose):
@@ -43,7 +43,7 @@ class Trajectory:
         """Returns (state, pose, velocity, acceleration)."""
         state = self._lib.mlt_step(self._h, dt, *(a.ctypes.data_as(_F6) for a in self._out))
         if state < 0:
-            raise RuntimeError("mlctraj: step before start")
+            raise RuntimeError("maglevtraj: step before start")
         return state, *(a.copy() for a in self._out)
 
     def move_to(self, target):

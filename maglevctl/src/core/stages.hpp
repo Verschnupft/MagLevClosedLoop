@@ -1,6 +1,7 @@
 // The exchangeable stages of one cycle. maglevctl.cpp runs them between its fixed steps (overheat check, CoE state
 // machine before; slew limit, coil cap, power limit after):
-//   Compensation -> PoseEstimation -> Sequence -> Controller (+ Feedforward) -> Actuation
+//   Compensation -> PoseEstimation -> Controller (+ Feedforward) -> Actuation
+// The reference comes from the host (mlc_set_reference); start-up and soft start are fixed in maglevctl.cpp.
 // Implementations live in src/stages/<stage>/. PoseEstimation is either closed (estimation/closed, e.g. the
 // template's own fit) or modular: a SensorSelection, PoseEstimator and PoseFilter (estimation/modular). factory.cpp
 // builds the implementations named in the config ([<stage>] name = ...).
@@ -46,7 +47,7 @@ struct Estimate {
 };
 
 // Reference pose; velocity (for the controller) and acceleration (for the feed-forward), world frame, zero if the
-// sequence has none.
+// host gives none.
 struct Reference {
     float p[3] = {};                            // m, bottom-face centre
     float R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -72,10 +73,8 @@ public:
     // hall: compensated, 150 per tile. wrench: the wrench acting on the mover since the last cycle (world frame, N and
     // N m about the CoM), nullptr if none. False on a device / network error (err).
     virtual bool update(const float* hall, const double* wrench, Estimate& est, std::string& err) = 0;
-    // The drives were switched off: the sequence starts again.
+    // The drives were switched off: the start-up begins again.
     virtual void drives_off() {}
-    // Last good position (m, array frame, x and y): after a restart the sequence hovers over its tile.
-    virtual const float* hold_position() const = 0;
     // The pose network, for mlc_network_infer; nullptr if there is none.
     virtual Network* network() = 0;
 };
@@ -113,25 +112,6 @@ public:
     virtual Vec6 predict(const double* wrench) = 0;
     // pose: the estimate, nullptr if there is none. rate in mm/s and deg/s (Euler angle rates).
     virtual void update(const Vec6* pose, Vec6& pose_out, Vec6& rate_out) = 0;
-};
-
-// The reference: what the mover should do once the drives are enabled.
-class Sequence {
-public:
-    virtual ~Sequence() {}
-    virtual bool configure(const Config& c, const Grid& g, std::string& err) = 0;
-    // Start again (drives off); x_mm, y_mm: last good position, info frame.
-    virtual void reset(float x_mm, float y_mm) = 0;
-    // One cycle with the drives enabled; pos: estimated pose, info frame (mm, deg). Returns true while the controller
-    // runs; wrench_scale (0..1) then scales its wrench (soft start).
-    virtual bool step(const float* pos, float& wrench_scale) = 0;
-    // Reference pose, info frame (mm, deg).
-    virtual const float* setpos() const = 0;
-    // Its velocity and acceleration (mm/s, deg/s Euler rates; per s^2); nullptr: none.
-    virtual const float* setvel() const { return nullptr; }
-    virtual const float* setacc() const { return nullptr; }
-    // Reference from the host (mlc_set_reference); false if the sequence takes none.
-    virtual bool set_reference(const float* pose, const float* vel, const float* acc) { return false; }
 };
 
 // Estimate + reference -> desired wrench (world frame: Fx Fy Fz in N with gravity, Tx Ty Tz in N m about the CoM).

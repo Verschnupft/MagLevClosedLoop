@@ -1,7 +1,8 @@
 // maglevctl: one TwinCAT cycle (mlc_cycle) for the APM4330 on a rows x cols tile array (config [tiles]).
 //   fixed: overheat check -> CoE state machine
-//   stages (stages.hpp, chosen in the config, factory.cpp): compensation -> pose estimation -> sequence -> controller
-//     (+ feed-forward) -> actuation
+//   stages (stages.hpp, chosen in the config, factory.cpp): compensation -> pose estimation
+//   fixed: start-up (rest, settle, soft start); the reference comes from the host (mlc_set_reference)
+//   stages: controller (+ feed-forward) -> actuation
 //   fixed: d / q / phi (slew limit, coil cap, power limit) -> alphabeta, info area.
 #include "include/maglevctl.h"
 
@@ -37,9 +38,20 @@ const int OVERHEAT_CLEAR_TEMP = 500;      // ... until all are below
 const unsigned long long COE_WAIT = 2000; // cycles between CoE controlword steps
 const int STATUS_ENABLED = 4135;          // CoE status word "operation enabled"
 
+// start-up once the drives are enabled
+const unsigned long long REST_CYCLES = 500;      // zero current
+const unsigned long long SETTLE_CYCLES = 4000;   // zero current, the pose estimation settles
+
 const float TWO_PI = 6.28318530717958647692f;
 
 float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
+
+// soft start: the wrench ramps up over control cycles 100..200
+float ramp(unsigned long long cycles)
+{
+    const float k = (float)(long long)(cycles - REST_CYCLES - SETTLE_CYCLES - 100);
+    return clampf(k / 100.0f, 0.000001f, 1.0f);
+}
 
 uint16_t angle_u16(float a)
 {
@@ -63,7 +75,13 @@ struct MlcHandle {
     // module
     unsigned long long m_counter = 0;
     bool overheat = false;
-    bool controlling = false;   // the controller ran at full wrench in the last cycle (mlc_controlling)
+    int state = MLC_STATE_DISABLED;   // mlc_state
+
+    // start-up and reference (info frame: mm, deg; vel, acc: per s, s^2, Euler angle rates)
+    bool passive = false;                  // [control] enabled = 0: never controls
+    unsigned long long enabled_cycles = 0; // cycles since the drives were enabled
+    bool landed = false;                   // mlc_set_reference without pose: off until the drives are enabled again
+    float setpos[6] = {}, setvel[6] = {}, setacc[6] = {};
 
     // buffers, sized in mlc_create
     std::vector<float> hall, uv;
@@ -71,15 +89,15 @@ struct MlcHandle {
 };
 
 // ── per-cycle parts ──────────────────────────────────────────────────────────────────────────────────────────────────
-// drives off: the sequence starts again over the tile of the last good position
+// drives off: the start-up begins again
 static void restart(MlcHandle* h)
 {
-    h->controlling = false;
     h->stages.pose->drives_off();
     h->has_prev = h->has_acting = false;
     h->stages.controller->reset();
-    const float* p = h->stages.pose->hold_position();
-    h->stages.sequence->reset(h->grid.x_mm(p[0]), h->grid.y_mm(p[1]));
+    h->enabled_cycles = 0;
+    h->landed = false;
+    for (int i = 0; i < 6; ++i) h->setpos[i] = h->setvel[i] = h->setacc[i] = 0.f;
 }
 
 static void zero_current(MlcHandle* h, MlcTcOutput* o, int16_t q)
@@ -140,32 +158,28 @@ static void drive_command(const float* uv, float psu_time_to_shutdown_ms, float*
     }
 }
 
-// the sequence's reference (info frame, mm / deg, Euler rates) -> Reference for the controller (array frame, m / rad,
+// the host's reference (info frame, mm / deg, Euler rates) -> Reference for the controller (array frame, m / rad,
 // world angular rates)
-static Reference make_reference(const Grid& g, const Sequence& seq)
+static Reference make_reference(const Grid& g, const float* setpos, const float* setvel, const float* setacc)
 {
     Reference ref;
-    const float* setpos = seq.setpos();
     ref.p[0] = g.x_m(setpos[0]);
     ref.p[1] = g.y_m(setpos[1]);
     ref.p[2] = setpos[2] * 0.001f;
     euler_R(&setpos[3], ref.R);
-    const float* setvel = seq.setvel();
-    const float* setacc = seq.setacc();
-    if (setvel && setacc) {   // Euler rates -> world angular rates (the same map for the acceleration: small angles)
-        const float d2r = 3.14159265358979323846f / 180.f;
-        const float cp = std::cos(setpos[4] * d2r), sp = std::sin(setpos[4] * d2r);
-        const float cy = std::cos(setpos[5] * d2r), sy = std::sin(setpos[5] * d2r);
-        const float* src[2] = {setvel, setacc};
-        float* lin[2] = {ref.vel, ref.acc};
-        float* ang[2] = {ref.omega, ref.alpha};
-        for (int k = 0; k < 2; ++k) {
-            for (int i = 0; i < 3; ++i) lin[k][i] = src[k][i] * 0.001f;
-            const float dr = src[k][3] * d2r, dp = src[k][4] * d2r, dy = src[k][5] * d2r;
-            ang[k][0] = cy * cp * dr - sy * dp;
-            ang[k][1] = sy * cp * dr + cy * dp;
-            ang[k][2] = -sp * dr + dy;
-        }
+    // Euler rates -> world angular rates (the same map for the acceleration: small angles)
+    const float d2r = 3.14159265358979323846f / 180.f;
+    const float cp = std::cos(setpos[4] * d2r), sp = std::sin(setpos[4] * d2r);
+    const float cy = std::cos(setpos[5] * d2r), sy = std::sin(setpos[5] * d2r);
+    const float* src[2] = {setvel, setacc};
+    float* lin[2] = {ref.vel, ref.acc};
+    float* ang[2] = {ref.omega, ref.alpha};
+    for (int k = 0; k < 2; ++k) {
+        for (int i = 0; i < 3; ++i) lin[k][i] = src[k][i] * 0.001f;
+        const float dr = src[k][3] * d2r, dp = src[k][4] * d2r, dy = src[k][5] * d2r;
+        ang[k][0] = cy * cp * dr - sy * dp;
+        ang[k][1] = sy * cp * dr + cy * dp;
+        ang[k][2] = -sp * dr + dy;
     }
     return ref;
 }
@@ -202,6 +216,7 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
         restart(h);
         zero_current(h, out, 0);
         info->m_counter = h->m_counter;
+        h->state = MLC_STATE_OVERHEAT;
         return 0;
     }
 
@@ -233,6 +248,7 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
     // 4. pose and velocity
     if (!st.pose->update(hall, h->has_acting ? h->wrench_acting : nullptr, h->est, h->err)) {
         zero_current(h, out, enabled ? 1 : 0);
+        h->state = MLC_STATE_ERROR;
         return -1;
     }
     info->pos[0] = g.x_mm(h->est.p[0]);
@@ -240,21 +256,32 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
     info->pos[2] = h->est.p[2] * 1000.f;
     R_euler(h->est.R, &info->pos[3]);
 
-    // 5. sequence: restarts whenever the drives are not enabled
+    // 5. start-up (fixed), again whenever the drives are not enabled: rest and settle at zero current while the
+    //    reference follows the estimate; then the controller holds that pose with a soft start until the host sets a
+    //    reference
     bool control = false;
     float wrench_scale = 0.f;
-    if (!enabled) restart(h);
-    else control = st.sequence->step(info->pos, wrench_scale);
-    const float* setpos = st.sequence->setpos();
-    for (int i = 0; i < 6; ++i) info->setpos[i] = setpos[i];
-    h->controlling = control && wrench_scale >= 1.f;
+    if (!enabled) {
+        restart(h);
+        h->state = MLC_STATE_DISABLED;
+    } else if (++h->enabled_cycles <= REST_CYCLES + SETTLE_CYCLES || h->passive) {
+        for (int i = 0; i < 6; ++i) { h->setpos[i] = info->pos[i]; h->setvel[i] = h->setacc[i] = 0.f; }
+        h->state = h->passive ? MLC_STATE_PASSIVE : MLC_STATE_SETTLING;
+    } else if (h->landed) {
+        h->state = MLC_STATE_LANDED;
+    } else {
+        control = true;
+        wrench_scale = ramp(h->enabled_cycles);
+        h->state = wrench_scale >= 1.f ? MLC_STATE_READY : MLC_STATE_RAMP;
+    }
+    for (int i = 0; i < 6; ++i) info->setpos[i] = h->setpos[i];
 
     // 6. controller -> wrench -> actuation -> coil currents
     float* uv = h->uv.data();
     bool ok = false;
     double applied[6] = {};
     if (control) {
-        const Reference ref = make_reference(g, *st.sequence);
+        const Reference ref = make_reference(g, h->setpos, h->setvel, h->setacc);
         WtcInput w;
         st.controller->step(h->est, ref, w.wrench);
         st.feedforward->step(h->est, ref, w.wrench);
@@ -301,6 +328,7 @@ MLC_API MlcHandle* mlc_create_with(const char* config_path, const char* override
         h->grid.cols = (int)c.num("tiles.cols", 1.f);
         if (h->grid.rows < 1 || h->grid.cols < 1) e = "tiles.rows / tiles.cols must be >= 1";
         else if (!make_stages(c, h->grid, h->mp, h->stages, e) && e.empty()) e = "stage configuration failed";
+        h->passive = c.num("control.enabled", 1.f) == 0.f;
     }
     if (!e.empty()) {
         if (err && err_len > 0) std::snprintf(err, (size_t)err_len, "%s", e.c_str());
@@ -339,10 +367,15 @@ MLC_API const char* mlc_last_error(MlcHandle* h) { return h ? h->err.c_str() : "
 MLC_API int mlc_set_reference(MlcHandle* h, const float* pose, const float* vel, const float* acc)
 {
     if (!h) return -1;
-    if (!h->stages.sequence->set_reference(pose, vel, acc)) { h->err = "the sequence takes no reference (external)"; return -1; }
+    if (!pose) { h->landed = true; return 0; }
+    for (int i = 0; i < 6; ++i) {
+        h->setpos[i] = pose[i];
+        h->setvel[i] = vel ? vel[i] : 0.f;
+        h->setacc[i] = acc ? acc[i] : 0.f;
+    }
     return 0;
 }
 
-MLC_API int mlc_controlling(MlcHandle* h) { return h && h->controlling ? 1 : 0; }
+MLC_API int mlc_state(MlcHandle* h) { return h ? h->state : MLC_STATE_ERROR; }
 
 }  // extern "C"

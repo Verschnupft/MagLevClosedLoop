@@ -18,7 +18,6 @@ public:
         : estimator_(std::move(estimator)), filter_(std::move(filter)) {}
     bool configure(const Config& c, const Grid& g, std::string& err) override;
     bool update(const float* hall, const double* wrench, Estimate& est, std::string& err) override;
-    const float* hold_position() const override { return hold_p_; }
     Network* network() override { return estimator_->network(); }
 
 private:
@@ -32,7 +31,6 @@ private:
     int start_frames_ = 400, start_count_ = 0;
     Vec6 start_first_{}, start_sum_{};
     Vec6 pose_{};            // last filtered pose, info frame (mm, deg)
-    float hold_p_[3] = {};   // last estimate position, m, array frame
 };
 
 }  // namespace mlc

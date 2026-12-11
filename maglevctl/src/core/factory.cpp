@@ -8,7 +8,6 @@
 #include "stages/compensation/no_compensation.hpp"
 #include "stages/estimation/modular/filter/pose_filters.hpp"
 #include "stages/estimation/modular/selection/sensor_selection.hpp"
-#include "stages/sequence/sequence.hpp"
 #include "stages/compensation/stator_compensation.hpp"
 #include "stages/estimation/closed/template_pose.hpp"
 #include "stages/actuation/wrench_to_currents.hpp"
@@ -64,13 +63,6 @@ bool make_stages(const Config& c, const Grid& g, const MoverParams& mp, Stages& 
     if (!s.compensation->configure(c, g, err)) return false;
 
     if (!make_pose(c, g, mp, s, err)) return false;
-
-    name = c.str("sequence.name", "lift_off");
-    if (name == "lift_off") s.sequence.reset(new LiftOffSequence());
-    else if (name == "passive") s.sequence.reset(new PassiveSequence());
-    else if (name == "external") s.sequence.reset(new ExternalSequence());
-    else { err = unknown("sequence", name); return false; }
-    if (!s.sequence->configure(c, g, err)) return false;
 
     name = c.str("controller.name", "pid");
     if (name == "pid") s.controller.reset(new PidController());

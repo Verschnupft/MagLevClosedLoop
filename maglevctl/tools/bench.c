@@ -2,7 +2,7 @@
  * pose network, mlc_network_infer alone, on constant Hall values. The values do not matter for the networks. They are
  * not zero: without any field the estimators see no mover and skip the network. The Gauss-Newton fits (template,
  * gauss_newton) depend on the values: without a real mover they never track and run their start iterations, so
- * their numbers are an upper bound; take theirs from a closed loop (simulation: run.py) or the real system.
+ * their numbers are an upper bound; take theirs from a closed loop (simulation) or the real system.
  * Usage: bench [-n cycles] <config.ini> ...
  * Prints per config: mean, p99 and max (us), and the cycles over the 250 us budget. */
 #include <stdio.h>

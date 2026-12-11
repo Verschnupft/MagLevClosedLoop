@@ -1,0 +1,4 @@
+# Hover: lift-off to 4 mm over the centre of the start tile, level, yaw 0, and hold (no landing).
+# One target per line: x y (mm, from the centre of the tile the mover rests on), z (mm), roll pitch yaw (deg),
+# hold (s) after the move. maglevtraj [program] file. z = 0: the start height; a last line with z = 0 lands.
+0 0 4 0 0 0 0

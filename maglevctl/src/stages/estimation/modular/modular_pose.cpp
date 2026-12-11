@@ -89,7 +89,6 @@ void ModularPoseEstimation::to_estimate(const Vec6& rate, Estimate& est)
     est.omega[0] = (float)(cy * cp * dr - sy * dp);
     est.omega[1] = (float)(sy * cp * dr + cy * dp);
     est.omega[2] = (float)(-sp * dr + dy);
-    for (int i = 0; i < 3; ++i) hold_p_[i] = est.p[i];
 }
 
 }  // namespace mlc

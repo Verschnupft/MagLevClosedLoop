@@ -1,5 +1,5 @@
 """Adapter between MagLevSim and libmaglevctl (`maglevctl/`, the TwinCAT controller), optionally with the trajectory
-planner libmlctraj (`trajectory/`) as the host would call it. Only this module uses MagLevSim.
+planner libmaglevtraj (`maglevtraj/`) as the host would call it. Only this module uses MagLevSim.
 
 The controller gets what the TwinCAT module gives it: raw Hall counts, drives enabled, cool drives, the PSU time to
 shutdown of the simulator. Ground truth is only logged. Without the coil field in the simulated Hall data
@@ -17,9 +17,9 @@ from maglevsim import MagLevSim
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPOSITORY_ROOT / "maglevctl" / "python"))
-sys.path.insert(0, str(REPOSITORY_ROOT / "trajectory" / "python"))
+sys.path.insert(0, str(REPOSITORY_ROOT / "maglevtraj" / "python"))
 import maglevctl
-import mlctraj
+import maglevtraj
 
 RAD_PER_PHI_INCR = 2 * math.pi / 65535  # maglevctl: phi = angle / (2 pi) * 65535
 DT_S = 0.00025
@@ -68,11 +68,30 @@ def sim_overrides(sim: MagLevSim) -> str | None:
   return NO_COMPENSATION if sim.config.scaling_const_stator == 0.0 else None
 
 
+class Host:
+  """The host's part as in the TwinCAT module: once the controller is ready, the trajectory starts at the estimate and
+  its reference goes to `mlc_set_reference` every cycle, until it lands or the controller stops."""
+
+  def __init__(self, trajectory: maglevtraj.Trajectory) -> None:
+    self.trajectory, self.started, self.done, self.state = trajectory, False, False, None
+
+  def after_cycle(self, controller: maglevctl.Controller, output: maglevctl.Result) -> None:
+    ready = controller.state() == maglevctl.STATE_READY
+    if not self.started and ready:
+      self.trajectory.start(output.pos)
+      self.started = True
+    elif self.started and not self.done and not ready:
+      self.done = True
+    if self.started and not self.done:
+      self.state, pose, velocity, acceleration = self.trajectory.step(DT_S)
+      controller.set_reference(None if self.state == maglevtraj.LANDED else pose, velocity, acceleration)
+      self.done = self.state == maglevtraj.LANDED
+
+
 def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg, overrides: str = "",
-        trajectory: mlctraj.Trajectory | None = None, stop_after_done: int | None = None) -> LoopLog:
-  """At most `cycles` cycles. With `trajectory` (the controller needs [sequence] name = external): started at the
-  estimate once the controller has taken over, its reference goes to `mlc_set_reference` every cycle; with
-  `stop_after_done`, the run ends that many cycles after the program has ended."""
+        trajectory: maglevtraj.Trajectory | None = None, stop_after_done: int | None = None) -> LoopLog:
+  """At most `cycles` cycles. With `trajectory`: driven by `Host`; with `stop_after_done`, the run ends that many cycles
+  after the program has ended. Without: the controller holds the pose it took over at."""
   controller = maglevctl.Controller(config, overrides=(sim_overrides(sim) or "") + overrides or None)
   if controller.tiles != sim.tile_count:
     raise ValueError(f"{config} has {controller.tiles} tiles, the simulator {sim.tile_count}")
@@ -83,7 +102,8 @@ def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg, overrides
 
   command = np.zeros((sim.tile_count, 24, 3))
   rows = {name: [] for name in ("true_pose", "estimated_pose", "reference", "command", "hall")}
-  remaining, started = None, False
+  host = Host(trajectory) if trajectory is not None else None
+  remaining = None
   for _ in range(cycles):
     if remaining is not None:
       if remaining == 0:
@@ -95,52 +115,36 @@ def run(sim: MagLevSim, config: Path, cycles: int, initial_pose_mmdeg, overrides
     hall = result.hall_sensor_measurements.detach().cpu().double().numpy().reshape(-1)
     output = controller.cycle(hall, psu_time_to_shutdown_ms=psu_ms)
     command = to_command(output, sim.tile_count)  # acts in the next cycle
-    if trajectory is not None:
-      if not started and controller.controlling():
-        trajectory.start(output.pos)
-        started = True
-      if started:
-        state, pose, velocity, acceleration = trajectory.step(DT_S)
-        controller.set_reference(None if state == mlctraj.LANDED else pose, velocity, acceleration)
-        if remaining is None and stop_after_done is not None and state != mlctraj.MOVING:
-          remaining = stop_after_done
+    if host is not None:
+      host.after_cycle(controller, output)
+      if remaining is None and stop_after_done is not None and host.started and host.state != maglevtraj.MOVING:
+        remaining = stop_after_done
     for name, value in zip(rows, (true_pose, output.pos, output.setpos, command, hall), strict=True):
       rows[name].append(value)
   controller.close()
   return LoopLog(**{name: np.stack(values) for name, values in rows.items()}, cycle_ns=np.asarray(timer.ns))
 
 
-def replay(config: Path, hall: np.ndarray, psu_time_to_shutdown_ms: float,
-           overrides: str | None = None) -> tuple[np.ndarray, np.ndarray]:
-  """Runs a fresh controller on recorded Hall frames in a tight loop. Returns (estimated poses, cycle times in ns).
+def replay(config: Path, hall: np.ndarray, psu_time_to_shutdown_ms: float, overrides: str | None = None,
+           trajectory: maglevtraj.Trajectory | None = None) -> tuple[np.ndarray, np.ndarray]:
+  """Runs a fresh controller (and a fresh `trajectory` of the same program, if the run had one) on recorded Hall
+  frames in a tight loop. Returns (estimated poses, cycle times in ns).
 
   The controller is deterministic, so the poses equal those of the closed loop; the times are free of the simulator's
   cache and scheduler effects.
   """
   controller = maglevctl.Controller(config, overrides=overrides)
   timer = CycleTimer(controller)
-  poses = np.stack([controller.cycle(frame, psu_time_to_shutdown_ms=psu_time_to_shutdown_ms).pos for frame in hall])
+  host = Host(trajectory) if trajectory is not None else None
+  poses = []
+  for frame in hall:
+    output = controller.cycle(frame, psu_time_to_shutdown_ms=psu_time_to_shutdown_ms)
+    if host is not None:
+      host.after_cycle(controller, output)
+    poses.append(output.pos)
   controller.close()
+  poses = np.stack(poses)
   return poses, np.asarray(timer.ns)
-
-
-def network_ns(config: Path, hall: np.ndarray) -> np.ndarray:
-  """Wall time of `mlc_network_infer` per call on the first tile of each Hall frame (raw, uncompensated counts)."""
-  controller = maglevctl.Controller(config)
-  infer = controller._lib.mlc_network_infer
-  inputs = [np.ascontiguousarray(frame[:150], dtype=np.float32) for frame in hall]
-  out = np.zeros(8, dtype=np.float32)
-  pointer = maglevctl.C.POINTER(maglevctl.C.c_float)
-  out_pointer = out.ctypes.data_as(pointer)
-  in_pointers = [x.ctypes.data_as(pointer) for x in inputs]
-  times = []
-  for x in in_pointers:
-    start = time.perf_counter_ns()
-    if infer(controller._h, x, out_pointer) < 0:
-      raise RuntimeError(controller._lib.mlc_last_error(controller._h).decode())
-    times.append(time.perf_counter_ns() - start)
-  controller.close()
-  return np.asarray(times)
 
 
 def pose_error(log: LoopLog) -> np.ndarray:

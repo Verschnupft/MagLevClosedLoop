@@ -20,8 +20,8 @@ struct ControlParams {
 };
 
 // [controller] name = pid: the template's PID, gains from [control] (xy_kp, xy_kd, xy_ki, xy_imax, z_..., roll_pitch_...,
-// yaw_...; defaults above). The damping acts on the velocity error (reference velocity: zero unless the sequence has
-// one, e.g. external).
+// yaw_...; defaults above). The damping acts on the velocity error (reference velocity: zero unless the host gives
+// one, e.g. from the trajectory planner).
 class PidController : public Controller {
 public:
     bool configure(const Config& c, const MoverParams& mp, std::string& err) override;

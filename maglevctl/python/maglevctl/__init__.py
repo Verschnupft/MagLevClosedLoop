@@ -5,7 +5,7 @@
     r = ctl.cycle(hall)                   # one 4 kHz cycle; hall: 150 raw Hall increments per tile (ctl.tiles)
     hall = my_sim.step(r.d, r.q, r.phi)   # the coil command -> the next Hall frame
     ctl.network_infer(x)                  # the configured pose network once (150 of one tile -> 8)
-    ctl.set_reference(pose, vel, acc)     # [sequence] name = external; ctl.controlling(): at full wrench
+    ctl.state() == maglevctl.STATE_READY  # then: ctl.set_reference(pose, vel, acc) every cycle
 
 The library is found at ../../build/libmaglevctl.so (relative to this file) or at $MAGLEVCTL_LIB.
 """
@@ -16,6 +16,9 @@ from pathlib import Path
 import numpy as np
 
 STATUS_ENABLED = 4135
+# mlc_state (include/maglevctl.h)
+(STATE_DISABLED, STATE_SETTLING, STATE_RAMP, STATE_READY, STATE_LANDED, STATE_PASSIVE, STATE_OVERHEAT,
+ STATE_ERROR) = range(8)
 _P = C.POINTER
 
 
@@ -61,7 +64,7 @@ class Controller:
         self._lib.mlc_tiles.argtypes = [C.c_void_p]
         f6 = C.POINTER(C.c_float)
         self._lib.mlc_set_reference.argtypes = [C.c_void_p, f6, f6, f6]
-        self._lib.mlc_controlling.argtypes = [C.c_void_p]
+        self._lib.mlc_state.argtypes = [C.c_void_p]
         err = C.create_string_buffer(1024)
         if overrides:
             self._h = self._lib.mlc_create_with(str(config).encode(), overrides.encode(), err, len(err))
@@ -99,15 +102,16 @@ class Controller:
         return out
 
     def set_reference(self, pose, vel=None, acc=None):
-        """Reference for [sequence] name = external (mm, deg; per s, s^2). pose None: the controller switches off."""
+        """Reference from the host (mm, deg; per s, s^2), used from the next cycle. pose None: the controller switches
+        off."""
         f6 = C.POINTER(C.c_float)
         arrays = [None if a is None else np.ascontiguousarray(a, np.float32) for a in (pose, vel, acc)]
         if self._lib.mlc_set_reference(self._h, *(None if a is None else a.ctypes.data_as(f6) for a in arrays)) != 0:
             raise RuntimeError(f"maglevctl: {self._lib.mlc_last_error(self._h).decode()}")
 
-    def controlling(self):
-        """True if the controller ran at full wrench in the last cycle."""
-        return self._lib.mlc_controlling(self._h) == 1
+    def state(self):
+        """mlc_state after the last cycle (STATE_*)."""
+        return self._lib.mlc_state(self._h)
 
     def close(self):
         if getattr(self, "_h", None):

@@ -1,6 +1,6 @@
 # T3: all axes at once (x, y, z, roll, pitch; yaw stays 0), the corners of a 40 x 30 mm rectangle.
 # One target per line: x y (mm, from the centre of the tile the mover rests on), z (mm), roll pitch yaw (deg),
-# hold (s) after the move. mlctraj [program] file. z = 0: the start height; a last line with z = 0 lands.
+# hold (s) after the move. maglevtraj [program] file. z = 0: the start height; a last line with z = 0 lands.
 0 0 4 0 0 0 1
 20 15 5 0.5 -0.5 0 1
 -20 15 3 -0.5 0.5 0 1

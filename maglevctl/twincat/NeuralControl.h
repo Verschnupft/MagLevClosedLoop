@@ -1,6 +1,6 @@
 ///////////////////////////////////////////////////////////////////////////////
 // NeuralControl.h -- TwinCAT module that copies its data areas to / from libmaglevctl.so (mlc_cycle); optionally
-// with the trajectory planner libmlctraj.so (trajectory/).
+// with the trajectory planner libmaglevtraj.so (maglevtraj/).
 // Any tile count: TCNC_TILES follows from the size of hall_sens in the input data area (150 per tile). The per-tile
 // fields (statusflag, PSU_input_time_to_shutdown_ms, controlword) may be scalars (one tile) or arrays (one per tile).
 ///////////////////////////////////////////////////////////////////////////////
@@ -8,7 +8,7 @@
 
 #include "NeuralControlInterfaces.h"
 #include "maglevctl.h"
-#include "mlctraj.h"
+#include "maglevtraj.h"
 
 static const int TCNC_TILES = (int)(sizeof(NeuralControlinput_dat::hall_sens) / sizeof(NeuralControlinput_dat::hall_sens[0]) / 150);
 
@@ -47,7 +47,7 @@ protected:
 	ITcCyclicCallerInfoPtr m_spCyclicCaller;
 
 	MlcHandle* m_mlc;          // the controller (libmaglevctl.so), created in SetObjStatePS
-	MltHandle* m_mlt;          // the trajectory planner (libmlctraj.so), nullptr if none
+	MltHandle* m_mlt;          // the trajectory planner (libmaglevtraj.so), nullptr if none
 	enum { TRAJ_OFF, TRAJ_WAIT, TRAJ_RUN, TRAJ_DONE } m_traj;   // WAIT: until the controller has taken over
 
 	// the library's view of the data areas (per tile, tile after tile)

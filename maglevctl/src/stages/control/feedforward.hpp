@@ -1,6 +1,6 @@
 // [feedforward] name = none (default) | acceleration: wrench added to the controller's. acceleration: mass x
-// reference acceleration and R diag(I) R^T x reference angular acceleration (zero unless the sequence has them, e.g.
-// external with the trajectory planner).
+// reference acceleration and R diag(I) R^T x reference angular acceleration (zero unless the host gives them, e.g. from
+// the trajectory planner).
 #pragma once
 
 #include "core/stages.hpp"

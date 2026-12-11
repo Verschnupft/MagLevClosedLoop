@@ -21,8 +21,6 @@ dev = [
     "pip",  # maglevctl/tools/fetch_cuda_headers.sh runs `python -m pip`
     "pytest>=8.0",
     "ruff>=0.12",
-    "onnx",  # export_networks.py
-    "onnxruntime",
     "tensorrt-cu13",  # libnvinfer.so.11 for the maglevctl Makefile (TRT_LIB)
 ]
 

@@ -15,7 +15,6 @@ public:
     bool configure(const Config& c, const Grid& g, std::string& err) override;
     bool update(const float* hall, const double* wrench, Estimate& est, std::string& err) override;
     void drives_off() override { efilt_.reset(); }
-    const float* hold_position() const override { return last_p_; }
     Network* network() override { return have_net_ ? &net_.raw() : nullptr; }
 
 private:
