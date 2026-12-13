@@ -28,6 +28,7 @@ static bool make_sensors(const Config& c, const Grid& g, std::unique_ptr<SensorS
     return s->configure(c, g, err);
 }
 
+// After the controller: the filter is designed for its velocity-loop bandwidth.
 static bool make_pose(const Config& c, const Grid& g, const MoverParams& mp, Stages& s, std::string& err)
 {
     const std::string name = c.str("estimator.name", "template");
@@ -49,7 +50,9 @@ static bool make_pose(const Config& c, const Grid& g, const MoverParams& mp, Sta
     if (filter_name == "low_pass") filter.reset(new LowPassFilter());
     else if (filter_name == "kalman") filter.reset(new KalmanFilter());
     else { err = filter_name.empty() ? "estimator " + name + " needs [filter] name" : unknown("filter", filter_name); return false; }
-    if (!filter->configure(c, mp, err)) return false;
+    double bandwidth[6];
+    s.controller->velocity_bandwidth(bandwidth);
+    if (!filter->configure(c, mp, bandwidth, err)) return false;
     s.pose.reset(new ModularPoseEstimation(std::move(estimator), std::move(filter)));
     return s.pose->configure(c, g, err);
 }
@@ -62,13 +65,13 @@ bool make_stages(const Config& c, const Grid& g, const MoverParams& mp, Stages& 
     else { err = unknown("compensation", name); return false; }
     if (!s.compensation->configure(c, g, err)) return false;
 
-    if (!make_pose(c, g, mp, s, err)) return false;
-
     name = c.str("controller.name", "pid");
     if (name == "pid") s.controller.reset(new PidController());
     else if (name == "imc") s.controller.reset(new ImcController());
     else { err = unknown("controller", name); return false; }
     if (!s.controller->configure(c, mp, err)) return false;
+
+    if (!make_pose(c, g, mp, s, err)) return false;
 
     name = c.str("feedforward.name", "none");
     if (name == "none") s.feedforward.reset(new NoFeedforward());

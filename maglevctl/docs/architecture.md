@@ -93,11 +93,14 @@ classDiagram
     PoseEstimation ..> PoseEstimator
     PoseEstimation ..> PoseFilter
     PoseEstimator o-- SensorSelection
+    Controller ..> PoseFilter : velocity bandwidth
 ```
 
 A pose estimation is either closed (`estimation/closed`, e.g. the template's Gauss-Newton fit with its own EMA filter)
 or modular (`estimation/modular`): a pose estimator with a pose filter. A pose estimator gets its sensor selection;
-networks need the one they were trained on (ONNX metadata `sensor_selection`).
+networks need the one they were trained on (ONNX metadata `sensor_selection`). The factory configures the controller
+first and passes its velocity-loop bandwidth (`Controller::velocity_bandwidth`: PID k_d, IMC 1/lambda) to the pose
+filter: the Kalman Q follows the controller (`[filter] bandwidth_ratio`).
 
 ## Code layout
 

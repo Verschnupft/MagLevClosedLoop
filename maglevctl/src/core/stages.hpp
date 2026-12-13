@@ -108,7 +108,9 @@ public:
 class PoseFilter {
 public:
     virtual ~PoseFilter() {}
-    virtual bool configure(const Config& c, const MoverParams& mp, std::string& err) = 0;
+    // loop_bandwidth_rad_s: the controller's velocity-loop bandwidth per axis (Controller::velocity_bandwidth).
+    virtual bool configure(const Config& c, const MoverParams& mp, const double* loop_bandwidth_rad_s,
+                           std::string& err) = 0;
     virtual void reset(const Vec6& pose) = 0;
     // Pose of this cycle before the estimate. wrench as in PoseEstimation::update.
     virtual Vec6 predict(const double* wrench) = 0;
@@ -123,6 +125,8 @@ public:
     virtual bool configure(const Config& c, const MoverParams& mp, std::string& err) = 0;
     virtual void reset() = 0;
     virtual void step(const Estimate& e, const Reference& r, float* wrench) = 0;
+    // Velocity-loop bandwidth per axis x, y, z, roll, pitch, yaw (rad/s), for the filter design. After configure().
+    virtual void velocity_bandwidth(double* rad_s) const = 0;
 };
 
 // Reference -> wrench added to the controller's (same frame and units).

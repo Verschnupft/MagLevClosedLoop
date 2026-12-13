@@ -43,7 +43,7 @@ Vec6 align_yaw_branch(const Vec6& pose, double reference_yaw_deg)
 }
 
 // ── low-pass difference ──────────────────────────────────────────────────────────────────────────────────────────────
-bool LowPassFilter::configure(const Config& c, const MoverParams&, std::string& err)
+bool LowPassFilter::configure(const Config& c, const MoverParams&, const double*, std::string& err)
 {
     double cutoff_rad_s[6];
     if (!c.numbers("filter.cutoff_rad_s", cutoff_rad_s, 6)) { err = "filter.cutoff_rad_s needs 6 values"; return false; }
@@ -83,15 +83,22 @@ void LowPassFilter::update(const Vec6* pose, Vec6& pose_out, Vec6& rate_out)
 }
 
 // ── Kalman ───────────────────────────────────────────────────────────────────────────────────────────────────────────
-bool KalmanFilter::configure(const Config& c, const MoverParams& mp, std::string& err)
+bool KalmanFilter::configure(const Config& c, const MoverParams& mp, const double* loop_bandwidth_rad_s,
+                             std::string& err)
 {
     KalmanParams params;
-    if (!c.numbers("filter.process_psd", params.process_psd, 6) ||
+    double ratio[6];
+    if (!c.numbers("filter.bandwidth_ratio", ratio, 6) ||
         !c.numbers("filter.measurement_std", params.measurement_std, 6) ||
         !c.numbers("filter.initial_rate_std", params.initial_rate_std, 6) ||
         !c.numbers("filter.initial_acceleration_std", params.initial_acceleration_std, 6)) {
-        err = "filter.process_psd, measurement_std, initial_rate_std, initial_acceleration_std need 6 values each";
+        err = "filter.bandwidth_ratio, measurement_std, initial_rate_std, initial_acceleration_std need 6 values each";
         return false;
+    }
+    for (int a = 0; a < 6; ++a) {
+        const double omega = ratio[a] * loop_bandwidth_rad_s[a];
+        if (!(omega > 0.0)) { err = "filter.bandwidth_ratio and the controller's bandwidth must be > 0"; return false; }
+        params.process_psd[a] = params.measurement_std[a] * params.measurement_std[a] * DT * std::pow(omega, 6);
     }
     params.control_input = c.num("filter.control_input", 1.f) != 0.f;
     params.mass = mp.mass;

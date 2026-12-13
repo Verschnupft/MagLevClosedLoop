@@ -27,6 +27,7 @@ public:
     bool configure(const Config& c, const MoverParams& mp, std::string& err) override;
     void reset() override;
     void step(const Estimate& e, const Reference& r, float* W) override;
+    void velocity_bandwidth(double* rad_s) const override;   // kd
 
 private:
     ControlParams c_;
@@ -49,6 +50,7 @@ public:
     bool configure(const Config& c, const MoverParams& mp, std::string& err) override;
     void reset() override;
     void step(const Estimate& e, const Reference& r, float* W) override;
+    void velocity_bandwidth(double* rad_s) const override;   // 1 / lambda
 
 private:
     MoverParams mp_;

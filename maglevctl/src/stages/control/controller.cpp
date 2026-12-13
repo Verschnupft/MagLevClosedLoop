@@ -23,6 +23,12 @@ bool PidController::configure(const Config& c, const MoverParams& mp, std::strin
     return true;
 }
 
+void PidController::velocity_bandwidth(double* w) const
+{
+    const float kd[6] = {c_.xy.kd, c_.xy.kd, c_.z.kd, c_.roll_pitch.kd, c_.roll_pitch.kd, c_.yaw.kd};
+    for (int i = 0; i < 6; ++i) w[i] = kd[i];
+}
+
 void PidController::reset()
 {
     for (int i = 0; i < 3; ++i) integ_[i] = integ_rp_[i] = omega_ref_[i] = 0.f;
@@ -110,6 +116,11 @@ bool ImcController::configure(const Config& c, const MoverParams& mp, std::strin
     }
     mp_ = mp;
     return true;
+}
+
+void ImcController::velocity_bandwidth(double* w) const
+{
+    for (int i = 0; i < 6; ++i) w[i] = kvel_[i];
 }
 
 void ImcController::reset()
