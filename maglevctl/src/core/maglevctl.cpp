@@ -1,7 +1,8 @@
 // maglevctl: one TwinCAT cycle (mlc_cycle) for the APM4330 on a rows x cols tile array (config [tiles]).
 //   fixed: overheat check -> CoE state machine
 //   stages (stages.hpp, chosen in the config, factory.cpp): compensation -> pose estimation
-//   fixed: start-up (rest, settle, soft start); the reference comes from the host (mlc_set_reference)
+//   fixed: start-up (rest, settle until the pose estimation is ready, soft start); the reference comes from the host
+//   (mlc_set_reference)
 //   stages: controller (+ feed-forward) -> actuation
 //   fixed: d / q / phi (slew limit, coil cap, power limit) -> alphabeta, info area.
 #include "include/maglevctl.h"
@@ -257,14 +258,15 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
     R_euler(h->est.R, &info->pos[3]);
 
     // 5. start-up (fixed), again whenever the drives are not enabled: rest and settle at zero current while the
-    //    reference follows the estimate; then the controller holds that pose with a soft start until the host sets a
-    //    reference
+    //    reference follows the estimate (settling lasts until the pose estimation is ready); then the controller holds
+    //    that pose with a soft start until the host sets a reference
     bool control = false;
     float wrench_scale = 0.f;
+    if (enabled && (h->enabled_cycles < REST_CYCLES + SETTLE_CYCLES || st.pose->ready())) ++h->enabled_cycles;
     if (!enabled) {
         restart(h);
         h->state = MLC_STATE_DISABLED;
-    } else if (++h->enabled_cycles <= REST_CYCLES + SETTLE_CYCLES || h->passive) {
+    } else if (h->enabled_cycles <= REST_CYCLES + SETTLE_CYCLES || h->passive) {
         for (int i = 0; i < 6; ++i) { h->setpos[i] = info->pos[i]; h->setvel[i] = h->setacc[i] = 0.f; }
         h->state = h->passive ? MLC_STATE_PASSIVE : MLC_STATE_SETTLING;
     } else if (h->landed) {
@@ -290,6 +292,10 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
         ok = st.actuation->compute(w, uv);
         for (int i = 0; ok && i < 2 * COILS_PER_TILE * nt; ++i) ok = std::isfinite(uv[i]);
         for (int i = 0; i < 6; ++i) applied[i] = w.wrench[i];
+        if (!ok) {   // zero current below; the host sees the error state
+            h->err = "actuation: no valid coil currents";
+            h->state = MLC_STATE_ERROR;
+        }
     }
     // Kalman input: the command of this cycle acts in the next one; the Hall data of a cycle show the second-last one
     for (int i = 0; i < 6; ++i) { h->wrench_acting[i] = h->wrench_prev[i]; h->wrench_prev[i] = applied[i]; }
@@ -329,6 +335,7 @@ MLC_API MlcHandle* mlc_create_with(const char* config_path, const char* override
         if (h->grid.rows < 1 || h->grid.cols < 1) e = "tiles.rows / tiles.cols must be >= 1";
         else if (!make_stages(c, h->grid, h->mp, h->stages, e) && e.empty()) e = "stage configuration failed";
         h->passive = c.num("control.enabled", 1.f) == 0.f;
+        if (e.empty() && !c.bad_number().empty()) e = "config: " + c.bad_number() + " is not a number";
     }
     if (!e.empty()) {
         if (err && err_len > 0) std::snprintf(err, (size_t)err_len, "%s", e.c_str());
@@ -368,6 +375,11 @@ MLC_API int mlc_set_reference(MlcHandle* h, const float* pose, const float* vel,
 {
     if (!h) return -1;
     if (!pose) { h->landed = true; return 0; }
+    for (int i = 0; i < 6; ++i)   // a NaN would stay in the controller's integrator
+        if (!std::isfinite(pose[i]) || (vel && !std::isfinite(vel[i])) || (acc && !std::isfinite(acc[i]))) {
+            h->err = "mlc_set_reference: value not finite";
+            return -1;
+        }
     for (int i = 0; i < 6; ++i) {
         h->setpos[i] = pose[i];
         h->setvel[i] = vel ? vel[i] : 0.f;

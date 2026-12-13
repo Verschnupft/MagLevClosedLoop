@@ -30,11 +30,20 @@ public:
         auto it = values_.find(key);
         return it == values_.end() ? def : it->second;
     }
-    float num(const std::string& key, float def) const
+    float num(const std::string& key, float def) const   // def if missing; an unreadable value is noted in bad_number()
     {
         auto it = values_.find(key);
-        return it == values_.end() ? def : std::strtof(it->second.c_str(), nullptr);
+        if (it == values_.end()) return def;
+        const char* s = it->second.c_str();
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || *end != '\0') {
+            if (bad_.empty()) bad_ = it->first;
+            return def;
+        }
+        return v;
     }
+    const std::string& bad_number() const { return bad_; }   // first key num() could not read, "" if none
     bool numbers(const std::string& key, double* out, int n) const   // "a b c ..."; false if missing or too short
     {
         const std::string s = str(key, "");
@@ -72,6 +81,7 @@ private:
     }
     std::string dir_;
     std::map<std::string, std::string> values_;
+    mutable std::string bad_;
 };
 
 }  // namespace mlc

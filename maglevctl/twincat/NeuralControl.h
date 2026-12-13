@@ -37,6 +37,7 @@ protected:
 
 	HRESULT AddModuleToCaller();
 	VOID RemoveModuleFromCaller();
+	VOID DestroyHandles();
 
 	CTcTrace m_Trace;
 
@@ -46,7 +47,7 @@ protected:
 	NeuralControlinfo_dat m_info_dat;
 	ITcCyclicCallerInfoPtr m_spCyclicCaller;
 
-	MlcHandle* m_mlc;          // the controller (libmaglevctl.so), created in SetObjStatePS
+	MlcHandle* m_mlc;          // the controller (libmaglevctl.so), created in SetObjStateSO
 	MltHandle* m_mlt;          // the trajectory planner (mlt_*, libmaglevctl.so), nullptr if none
 	enum { TRAJ_OFF, TRAJ_WAIT, TRAJ_RUN, TRAJ_DONE } m_traj;   // WAIT: until the controller has taken over
 

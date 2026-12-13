@@ -18,6 +18,7 @@ public:
         : estimator_(std::move(estimator)), filter_(std::move(filter)) {}
     bool configure(const Config& c, const Grid& g, std::string& err) override;
     bool update(const float* hall, const double* wrench, Estimate& est, std::string& err) override;
+    bool ready() const override { return started_; }
     Network* network() override { return estimator_->network(); }
 
 private:

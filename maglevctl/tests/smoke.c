@@ -1,5 +1,6 @@
 /* Test without hardware: mlc_cycle with zero Hall data (no mover), for the tile array of the config. Checks the CoE
- * controlword steps, the start-up, the host reference and the overheat shutdown. Usage: smoke <config.ini> */
+ * controlword steps, the start-up without a mover, the overheat shutdown and a config with a bad number. Usage:
+ * smoke <config.ini> */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,22 +41,15 @@ int main(int argc, char** argv)
     CHECK(cw[last] == 31 && cw[0] == 31, "CoE 35 -> 31, 4135 -> 31");
     CHECK(d[0] == 0 && q[0] == 0 && q[24 * n - 1] == 0, "zero current, drives off while not every tile is enabled");
 
-    /* all enabled: rest and settle, then soft start and control (no mover: zero current with q = 1) */
+    /* all enabled: rest and settle; no mover, so the pose estimation is never ready: it keeps settling at zero current
+     * with q = 1 (control, reference and landing: simulation/tests) */
     status[last] = 4135;
     mlc_cycle(h, &in, &out, &info);
     CHECK(mlc_state(h) == MLC_STATE_SETTLING, "start-up: settling");
     for (int k = 0; k < 6000; ++k)
         if (mlc_cycle(h, &in, &out, &info) != 0) { fprintf(stderr, "mlc_cycle: %s\n", mlc_last_error(h)); return 1; }
-    CHECK(mlc_state(h) == MLC_STATE_READY && d[0] == 0 && q[0] == 1 && q[24 * n - 1] == 1, "start-up: ready, q = 1");
-
-    /* the host's reference, then landing */
-    const float pose[6] = {120.f, 120.f, 4.f, 0.f, 0.f, 0.f};
-    mlc_set_reference(h, pose, NULL, NULL);
-    mlc_cycle(h, &in, &out, &info);
-    CHECK(info.setpos[2] == 4.0f && mlc_state(h) == MLC_STATE_READY, "host reference taken");
-    mlc_set_reference(h, NULL, NULL, NULL);
-    mlc_cycle(h, &in, &out, &info);
-    CHECK(mlc_state(h) == MLC_STATE_LANDED && d[0] == 0 && q[0] == 1, "landed: zero current");
+    CHECK(mlc_state(h) == MLC_STATE_SETTLING && d[0] == 0 && q[0] == 1 && q[24 * n - 1] == 1,
+          "no mover: still settling, zero current, q = 1");
 
     /* overheat on the last tile: zero current, drives off, until every temperature is below 500 */
     temps[6 * last + 3] = 700;
@@ -68,6 +62,10 @@ int main(int argc, char** argv)
     mlc_cycle(h, &in, &out, &info);
     CHECK(q[0] == 1 && mlc_state(h) == MLC_STATE_SETTLING, "overheat cleared, start-up begins again");
     mlc_destroy(h);
+
+    /* a value that is not a number fails the create */
+    CHECK(!mlc_create_with(argc > 1 ? argv[1] : "../configs/apm4330.ini", "[tiles]\nrows = one", err, sizeof err),
+          "config: a bad number is refused");
     printf("ok (%d tile%s)\n", n, n > 1 ? "s" : "");
     return 0;
 }

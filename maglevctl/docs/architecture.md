@@ -50,10 +50,10 @@ flowchart TD
     UP -- "soft start, ready" --> CTL[Controller] --> FF[Feed-forward] --> ACT[Actuation] --> LIM["Drive limits (fixed)"] --> OUT([coil command, pose, reference, state])
 ```
 
-Start-up once all drives are enabled: rest (500 cycles) and settle (4000) at zero current while the reference follows
-the estimate; then the controller holds that pose and the wrench ramps up over control cycles 100..200
+Start-up once all drives are enabled: rest (500 cycles) and settle (4000, longer until the pose estimation reports
+`ready()`) at zero current while the reference follows the estimate; then the controller holds that pose and the wrench ramps up over control cycles 100..200
 (`MLC_STATE_RAMP`), then `MLC_STATE_READY`: the host starts its reference at `info.pos`. `mlc_set_reference(pose
-NULL)` switches off until the drives are enabled again. `[control] enabled = 0`: never controls.
+NULL)` switches off until the drives are enabled again. `[control] enabled = 0`: never controls. No valid coil currents: zero current and `MLC_STATE_ERROR`.
 
 ## Stages
 

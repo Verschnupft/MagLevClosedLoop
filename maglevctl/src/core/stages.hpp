@@ -75,6 +75,8 @@ public:
     virtual bool update(const float* hall, const double* wrench, Estimate& est, std::string& err) = 0;
     // The drives were switched off: the start-up begins again.
     virtual void drives_off() {}
+    // True once the estimate is good enough to control on; the start-up waits for it.
+    virtual bool ready() const = 0;
     // The pose network, for mlc_network_infer; nullptr if there is none.
     virtual Network* network() = 0;
 };

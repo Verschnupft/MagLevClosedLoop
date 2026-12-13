@@ -1,6 +1,7 @@
 // Pose network: TensorRT (GPU) or ONNX Runtime (CPU). See network.hpp.
 #include "support/network/network.hpp"
 
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -27,6 +28,13 @@ bool read_file(const std::string& path, std::vector<char>& data)
     if (!f) return false;
     data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     return true;
+}
+
+uint64_t fnv1a(const std::vector<char>& data)
+{
+    uint64_t h = 14695981039346656037ull;
+    for (char c : data) h = (h ^ (unsigned char)c) * 1099511628211ull;
+    return h;
 }
 
 // ── TensorRT ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -79,12 +87,18 @@ public:
 
     bool load(const std::string& path, bool cuda_graph, std::string& err)
     {
-        // the engine is built once and stored as <file>.plan; delete that file after changing the .onnx
-        std::vector<char> plan;
+        // the engine is built once and stored as <file>.plan, behind a hash of the .onnx: a changed .onnx rebuilds it
+        std::vector<char> onnx, plan;
+        if (!read_file(path, onnx)) { err = "cannot read " + path; return false; }
+        const uint64_t key = fnv1a(onnx);
         const std::string plan_path = path + ".plan";
-        if (!read_file(plan_path, plan)) {
+        if (read_file(plan_path, plan) && plan.size() > sizeof key && std::memcmp(plan.data(), &key, sizeof key) == 0)
+            plan.erase(plan.begin(), plan.begin() + sizeof key);
+        else {
             if (!build_engine(path, lg_, plan, err)) return false;
-            std::ofstream(plan_path, std::ios::binary).write(plan.data(), (std::streamsize)plan.size());
+            std::ofstream f(plan_path, std::ios::binary);
+            f.write((const char*)&key, sizeof key);
+            f.write(plan.data(), (std::streamsize)plan.size());
         }
         runtime_.reset(nvinfer1::createInferRuntime(lg_));
         engine_.reset(runtime_->deserializeCudaEngine(plan.data(), plan.size()));

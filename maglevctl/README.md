@@ -40,7 +40,7 @@ make bench                           # cycle times without hardware
 | `mlc_tiles(h)` | Number of tiles (rows x cols): the arrays of `in` and `out` must be sized for it. |
 | `mlc_cycle(h, &in, &out, &info)` | One cycle. `in`, `out`: the module's input and output data (per tile, see "Tile arrays"); `out` is also an input: it must still hold the command of the previous cycle. 0 = ok, < 0 = error (zero current). |
 | `mlc_state(h)` | State after the last cycle, see below. |
-| `mlc_set_reference(h, pose, vel, acc)` | Reference from the next cycle on: pose `[x, y, z (mm), roll, pitch, yaw (deg)]`, velocity and acceleration (per s, s²; NULL = 0). `pose` NULL: the controller switches off (landed) until the drives are enabled again. |
+| `mlc_set_reference(h, pose, vel, acc)` | Reference from the next cycle on: pose `[x, y, z (mm), roll, pitch, yaw (deg)]`, velocity and acceleration (per s, s²; NULL = 0). `pose` NULL: the controller switches off (landed) until the drives are enabled again. A value that is not finite: -1, the reference stays. |
 | `mlc_network_infer(h, in150, out8)` | Runs the pose network once on one tile's 150 values, to check an exported model. |
 | `mlc_last_error(h)` | Text of the last error. |
 | `mlc_destroy(h)` | Frees the handle. Not real-time. |
@@ -50,13 +50,13 @@ States (`mlc_state`):
 | State | |
 |---|---|
 | `MLC_STATE_DISABLED` | drives not enabled (CoE start-up), zero current |
-| `MLC_STATE_SETTLING` | rest and settle (4500 cycles), zero current; the reference follows the estimate |
+| `MLC_STATE_SETTLING` | rest and settle (4500 cycles, longer until the pose estimation is ready), zero current; the reference follows the estimate |
 | `MLC_STATE_RAMP` | soft start (200 cycles): the controller holds the pose it took over at |
 | `MLC_STATE_READY` | controlling at full wrench: the host may give its reference, starting at `info.pos` |
 | `MLC_STATE_LANDED` | switched off by `mlc_set_reference(h, NULL, ...)` |
 | `MLC_STATE_PASSIVE` | `[control] enabled = 0`: never controls, estimates only (move the mover by hand) |
 | `MLC_STATE_OVERHEAT` | a drive is too hot: zero current, drives off |
-| `MLC_STATE_ERROR` | the last `mlc_cycle` failed (`mlc_last_error`) |
+| `MLC_STATE_ERROR` | the last `mlc_cycle` failed or gave no valid coil currents (`mlc_last_error`), zero current |
 
 The info area holds `pos` (pose estimate), `setpos` (reference), both mm / deg from the array's bottom-left corner
 (the position is the mover's bottom-face centre), and `m_counter` (cycle counter; reset by the overheat shutdown and by
@@ -149,8 +149,8 @@ backend = tensorrt        # tensorrt (GPU) | cpu (ONNX Runtime)
 cuda_graph = 0            # 1: TensorRT runs as one recorded CUDA graph launch (faster)
 ```
 
-TensorRT builds an engine from the .onnx on the first start and stores it next to it as `my_pose.onnx.plan`. Delete the
-.plan after changing the .onnx.
+TensorRT builds an engine from the .onnx on the first start and stores it next to it as `my_pose.onnx.plan`. A changed
+.onnx rebuilds it.
 
 * **Input:** float32 (1, 150), one tile's Hall values with the coils' field subtracted. Put any normalisation inside the model.
 * **Output:** float32 (1, 8), `[x, y, z (m, centre of that tile = 0), uz_x, uz_y, uz_z, cos(4 yaw), sin(4 yaw)]`.
@@ -187,8 +187,8 @@ The MagLevSim host of this repository: `../simulation/`.
 ## Run it on the tile (TwinCAT)
 
 1. **Set the paths.** At the top of `twincat/NeuralControl.cpp`, set the paths to `build/libmaglevctl.so` and the config.
-2. **What the module does.** It loads the library, then in every cycle copies its data areas to `mlc_cycle` and back. Without the library it sends zero current.
+2. **What the module does.** It loads the library (PREOP -> SAFEOP), creates the controller on every entry into OP (so it starts from rest each time) and destroys it on leaving OP. In every cycle it copies its data areas to `mlc_cycle` and back. Without the library it sends zero current.
 3. **Tile count.** The module takes it from its input data area (`hall_sens` has 150 per tile) and refuses a config with a different `[tiles]`. The per-tile fields (`statusflag`, `PSU_input_time_to_shutdown_ms`, `controlword`) can be single values (one tile) or arrays (one per tile).
-4. **Reference.** Without a trajectory the controller holds the pose it took over at (the mover stays on the stator). For a trajectory, set `TCNC_MLT_CONFIG` (program file in its `[program] file`); the module takes the `mlt_*` functions from the same `libmaglevctl.so`. Once the controller is ready, the module starts the program at the estimate and passes its reference every cycle; when the program lands, the controller switches off. The program runs once per module start; if the controller stops before (drives off, overheat), the module drops it.
+4. **Reference.** Without a trajectory the controller holds the pose it took over at (the mover stays on the stator). For a trajectory, set `TCNC_MLT_CONFIG` (program file in its `[program] file`); the module takes the `mlt_*` functions from the same `libmaglevctl.so`. Once the controller is ready, the module starts the program at the estimate and passes its reference every cycle; when the program lands, the controller switches off. The program runs once per entry into OP; if the controller stops before (drives off, overheat), the module drops it.
 5. **Time budget: 250 µs per cycle in total.** In simulation one cycle of the template takes ~60 µs on one tile, ~70 µs on 3 x 4. When the fit has no track it takes ~200 µs plus the network, at most every 4th cycle.
 6. **Updating the library.** Do not replace `libmaglevctl.so` while TwinCAT has it loaded.

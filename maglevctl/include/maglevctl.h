@@ -90,18 +90,20 @@ MLC_API const char* mlc_last_error(MlcHandle* h);
 /* Reference from the host, used from the next mlc_cycle on: pose x, y, z (mm, info frame), roll, pitch, yaw (deg);
  * vel, acc: per s and s^2 (Euler angle rates), NULL = zero. Until the controller takes over (MLC_STATE_RAMP) the
  * reference follows the estimate; set it from MLC_STATE_READY on, starting at info.pos. pose NULL: the controller
- * switches off (the mover has landed) until the drives are enabled again. 0 = ok. */
+ * switches off (the mover has landed) until the drives are enabled again. 0 = ok; -1 = a value is not finite (the
+ * reference stays). */
 MLC_API int mlc_set_reference(MlcHandle* h, const float* pose, const float* vel, const float* acc);
 
 /* State after the last mlc_cycle. */
 #define MLC_STATE_DISABLED 0   /* drives not enabled (CoE start-up), zero current */
-#define MLC_STATE_SETTLING 1   /* rest and settle (4500 cycles), zero current; the reference follows the estimate */
+#define MLC_STATE_SETTLING 1   /* rest and settle (4500 cycles, longer until the pose estimation is ready), zero
+                                  current; the reference follows the estimate */
 #define MLC_STATE_RAMP 2       /* soft start: the controller holds the pose it took over at */
 #define MLC_STATE_READY 3      /* controlling at full wrench: the host may give its reference */
 #define MLC_STATE_LANDED 4     /* switched off by mlc_set_reference(pose NULL) */
 #define MLC_STATE_PASSIVE 5    /* [control] enabled = 0: never controls, estimates only */
 #define MLC_STATE_OVERHEAT 6   /* a drive is too hot: zero current, drives off */
-#define MLC_STATE_ERROR 7      /* mlc_cycle failed (mlc_last_error) */
+#define MLC_STATE_ERROR 7      /* mlc_cycle failed or no valid coil currents (mlc_last_error), zero current */
 MLC_API int mlc_state(MlcHandle* h);
 
 #ifdef __cplusplus
