@@ -19,6 +19,7 @@ bool ModularPoseEstimation::configure(const Config& c, const Grid& g, std::strin
 
 bool ModularPoseEstimation::update(const float* hall, const double* wrench, Estimate& est, std::string& err)
 {
+    have_raw_ = false;
     if (!started_) {
         if (!start(hall, err)) return false;
         to_estimate(Vec6{}, est);
@@ -28,6 +29,8 @@ bool ModularPoseEstimation::update(const float* hall, const double* wrench, Esti
     Vec6 e;
     bool have = false;
     if (!estimator_->estimate(hall, pose_, e, have, err)) return false;
+    raw_ = e;
+    have_raw_ = have;
     Vec6 rate;
     filter_->update(have ? &e : nullptr, pose_, rate);
     to_estimate(rate, est);
@@ -38,7 +41,7 @@ bool ModularPoseEstimation::start(const float* hall, std::string& err)
 {
     Vec6 e;
     bool have = false;
-    if (start_count_ == 0) {
+    if (start_pass_ == 0) {   // first run: around the field-weighted centroid
         double weight = 0.0, x = 0.0, y = 0.0;
         for (int t = 0; t < g_.tiles(); ++t) {
             const double cx = ((t % g_.cols) + 0.5) * TILE_MM, cy = (g_.rows - t / g_.cols - 0.5) * TILE_MM;
@@ -51,16 +54,19 @@ bool ModularPoseEstimation::start(const float* hall, std::string& err)
             }
         }
         if (!(weight > 0.0)) return true;   // no field: no mover yet
-        Vec6 guess = {x / weight, y / weight, 0.0, 0.0, 0.0, 0.0};
-        for (int pass = 0; pass < 2; ++pass) {
-            if (!estimator_->estimate(hall, guess, e, have, err)) return false;
-            if (!have) return true;
-            guess = e;
-        }
-        start_first_ = e;
-        start_sum_ = Vec6{};
+        const Vec6 guess = {x / weight, y / weight, 0.0, 0.0, 0.0, 0.0};
+        if (!estimator_->estimate(hall, guess, e, have, err)) return false;
+        if (have) { start_first_ = e; start_pass_ = 1; }
+        return true;
     }
     if (!estimator_->estimate(hall, start_first_, e, have, err)) return false;
+    if (start_pass_ == 1) {   // second run: around the first result
+        start_pass_ = have ? 2 : 0;
+        if (have) { start_first_ = e; start_sum_ = Vec6{}; }
+        return true;
+    }
+    raw_ = e;
+    have_raw_ = have;
     if (!have) return true;
     e = align_yaw_branch(e, start_first_[5]);
     for (int i = 0; i < 6; ++i) start_sum_[i] += e[i];

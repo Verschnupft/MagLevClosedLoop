@@ -43,6 +43,7 @@ make bench                           # cycle times without hardware
 | `mlc_set_reference(h, pose, vel, acc)` | Reference from the next cycle on: pose `[x, y, z (mm), roll, pitch, yaw (deg)]`, velocity and acceleration (per s, s²; NULL = 0). `pose` NULL: the controller switches off (landed) until the drives are enabled again. A value that is not finite: -1, the reference stays. |
 | `mlc_network_infer(h, in150, out8)` | Runs the pose network once on one tile's 150 values, to check an exported model. |
 | `mlc_last_error(h)` | Text of the last error. |
+| `mlc_log_start(h, dir, trajectory_config, err, err_len)` | Logs every cycle from now on to a new file in `dir`, see "Cycle log". Not real-time. 0 = ok. |
 | `mlc_destroy(h)` | Frees the handle. Not real-time. |
 
 States (`mlc_state`):
@@ -167,6 +168,30 @@ export_pose_onnx(my_model, "my_pose.onnx")        # also compares ONNX with torc
 import maglevctl
 ctl = maglevctl.Controller("my_config.ini")        # [network] file = my_pose.onnx
 ctl.network_infer(hall150)                         # same backend as in the cycle
+```
+
+## Cycle log
+
+`mlc_log_start(h, dir, trajectory_config, ...)` writes every cycle to
+`<dir>/<date>_<time>_<config>_<trajectory program>.mlclog`, e.g. `20261216_140000_kf_log_mlp_t1_lift_hold_land.mlclog`: cycle time and its parts,
+Hall values (raw and compensated), estimate before and after the filter, reference, wrench, integrators, coil command,
+status. The header holds what was active (estimator, network, filter, sensors, controller) and the full text of the
+config, the trajectory config and the program. Every start makes a new file; an existing one is never overwritten. The TwinCAT module logs to
+`TCNC_MLC_LOG_DIR` (`""` = off) from every entry into OP until it leaves OP.
+
+* **Real-time:** the cycle only copies its record into a buffer (~4 s); a normal-priority thread, not on the isolated
+  CPU, writes the file. If the disk is too slow, records are dropped and counted (`dropped`).
+* **Size:** ~6 MB/s per tile (~21 GB/h). The log stops when the disk has less than 50 GB free.
+
+```bash
+cd maglevctl/python
+python -m maglevlog ../logs/<file>.mlclog                          # times, states
+python -m maglevlog ../logs/<file>.mlclog --csv out.csv --every 40 # table, every 40th cycle
+```
+
+```python
+import maglevlog
+header, log = maglevlog.load("maglevctl/logs/<file>.mlclog")       # NumPy: log["pos"], log["hall_raw"], ...
 ```
 
 ## Run it in a simulation (Python)

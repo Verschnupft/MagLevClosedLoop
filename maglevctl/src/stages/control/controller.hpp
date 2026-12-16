@@ -28,6 +28,11 @@ public:
     void reset() override;
     void step(const Estimate& e, const Reference& r, float* W) override;
     void velocity_bandwidth(double* rad_s) const override;   // kd
+    void integral(float* o) const override
+    {
+        for (int i = 0; i < 3; ++i) { o[i] = integ_[i]; o[3 + i] = integ_rp_[i]; }
+        o[6] = integ_yaw_;
+    }
 
 private:
     ControlParams c_;
@@ -51,6 +56,7 @@ public:
     void reset() override;
     void step(const Estimate& e, const Reference& r, float* W) override;
     void velocity_bandwidth(double* rad_s) const override;   // 1 / lambda
+    void integral(float* o) const override { for (int i = 0; i < 6; ++i) o[i] = integ_[i]; o[6] = 0.f; }
 
 private:
     MoverParams mp_;

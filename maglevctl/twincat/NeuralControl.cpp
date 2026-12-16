@@ -20,12 +20,39 @@ extern "C" int dlclose(void* handle) __attribute__((weak));
 #endif
 
 // ── edit these paths ────────────────────────────────────────────────────────────────────────────────────────────────
-static const char* TCNC_MLC_LIB_PATH = "/path/to/maglevctl/build/libmaglevctl.so";
-static const char* TCNC_MLC_CONFIG = "/path/to/maglevctl/configs/apm4330.ini";
+static const char* TCNC_MLC_LIB_PATH = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/build/libmaglevctl.so";
+static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/apm4330.ini";
+// Thesis estimators: comment out the line above and uncomment ONE line below. kf_: Kalman filter, without: low-pass;
+// _cpu: ONNX Runtime, without: TensorRT (GPU). These configs use the IMC controller ([controller] name = imc), not the PID.
+// Gauss-Newton
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/gauss_newton.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/kf_gauss_newton.ini";
+// Log-MLP
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/log_mlp.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/kf_log_mlp.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/log_mlp_cpu.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/kf_log_mlp_cpu.ini";
+// Log-CNN
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/log_cnn.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/kf_log_cnn.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/log_cnn_cpu.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/kf_log_cnn_cpu.ini";
+// Log-GNN
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/log_gnn.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/kf_log_gnn.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/log_gnn_cpu.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/kf_log_gnn_cpu.ini";
+// Log-Transformer
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/log_transformer_s.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/kf_log_transformer_s.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/log_transformer_s_cpu.ini";
+// static const char* TCNC_MLC_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/thesis/kf_log_transformer_s_cpu.ini";
 // Trajectory planner config: "" = none (the controller holds the pose it takes over at). The program file is set in
 // it ([program] file).
-static const char* TCNC_MLT_CONFIG = "";     // e.g. "/path/to/maglevctl/configs/trajectory/beckhoff_default.ini"
+static const char* TCNC_MLT_CONFIG = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/configs/trajectory/beckhoff_default.ini";
 static const double TCNC_DT_S = 0.00025;     // task cycle time, s
+// Cycle log: every entry into OP writes a new file here (~6 MB/s; reader: python/maglevlog). "" = no log.
+static const char* TCNC_MLC_LOG_DIR = "/media/internal/nvme/phhartmann/src/online-RL/student_review/MagLevClosedLoop/maglevctl/logs";
 
 // a per-tile field of a data area: scalar (one tile) or array (one entry per tile)
 template <class T> static inline T& tc_at(T& x, int) { return x; }
@@ -37,6 +64,7 @@ typedef void (*mlc_destroy_t)(MlcHandle*);
 typedef int (*mlc_cycle_t)(MlcHandle*, const MlcTcInput*, MlcTcOutput*, MlcTcInfo*);
 typedef int (*mlc_set_reference_t)(MlcHandle*, const float*, const float*, const float*);
 typedef int (*mlc_state_t)(MlcHandle*);
+typedef int (*mlc_log_start_t)(MlcHandle*, const char*, const char*, char*, int);
 typedef MltHandle* (*mlt_create_t)(const char*, char*, int);
 typedef void (*mlt_destroy_t)(MltHandle*);
 typedef int (*mlt_start_t)(MltHandle*, const float*);
@@ -49,6 +77,7 @@ static mlc_cycle_t g_mlc_cycle = nullptr;
 static mlc_tiles_t g_mlc_tiles = nullptr;
 static mlc_set_reference_t g_mlc_set_reference = nullptr;
 static mlc_state_t g_mlc_state = nullptr;
+static mlc_log_start_t g_mlc_log_start = nullptr;   // optional: nullptr with an older library
 
 static mlt_create_t g_mlt_create = nullptr;
 static mlt_destroy_t g_mlt_destroy = nullptr;
@@ -67,6 +96,7 @@ static bool LoadMaglevCtl()
 	g_mlc_tiles = (mlc_tiles_t)dlsym(g_mlc_lib, "mlc_tiles");
 	g_mlc_set_reference = (mlc_set_reference_t)dlsym(g_mlc_lib, "mlc_set_reference");
 	g_mlc_state = (mlc_state_t)dlsym(g_mlc_lib, "mlc_state");
+	g_mlc_log_start = (mlc_log_start_t)dlsym(g_mlc_lib, "mlc_log_start");
 	return g_mlc_create && g_mlc_destroy && g_mlc_cycle && g_mlc_tiles && g_mlc_set_reference && g_mlc_state;
 }
 
@@ -85,7 +115,7 @@ static void UnloadMaglevCtl()
 	if (g_mlc_lib && dlclose) dlclose(g_mlc_lib);
 	g_mlc_lib = nullptr;
 	g_mlc_create = nullptr; g_mlc_destroy = nullptr; g_mlc_cycle = nullptr; g_mlc_tiles = nullptr;
-	g_mlc_set_reference = nullptr; g_mlc_state = nullptr;
+	g_mlc_set_reference = nullptr; g_mlc_state = nullptr; g_mlc_log_start = nullptr;
 	g_mlt_create = nullptr; g_mlt_destroy = nullptr; g_mlt_start = nullptr; g_mlt_step = nullptr;
 }
 
@@ -215,6 +245,11 @@ HRESULT CNeuralControl::SetObjStateSO()
 			return E_FAIL;
 		}
 		m_traj = TRAJ_WAIT;
+	}
+	if (TCNC_MLC_LOG_DIR[0]) {   // a log that cannot start does not stop the controller
+		if (!g_mlc_log_start) m_Trace.Log(tlWarning, "NeuralControl: %s cannot log (no mlc_log_start)", TCNC_MLC_LIB_PATH);
+		else if (g_mlc_log_start(m_mlc, TCNC_MLC_LOG_DIR, TCNC_MLT_CONFIG, err, (int)sizeof(err)) != 0)
+			m_Trace.Log(tlWarning, "NeuralControl: no cycle log: %s", err);
 	}
 	memset(&m_output_dat, 0, sizeof(m_output_dat));
 	memset(m_d, 0, sizeof(m_d)); memset(m_q, 0, sizeof(m_q)); memset(m_phi, 0, sizeof(m_phi));

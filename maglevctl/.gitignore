@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 third_party/cuda/
 data/**/*.plan
+logs/

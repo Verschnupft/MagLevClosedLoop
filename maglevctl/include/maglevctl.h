@@ -15,7 +15,8 @@
  * from the host (e.g. the trajectory planner of this library, include/maglevtraj.h); without one the controller holds
  * the pose it took over at.
  *
- * mlc_cycle does no allocation, no file I/O and no locking. Positions: mm from the array's bottom-left corner (one
+ * mlc_cycle does no allocation, no file I/O and no locking (with mlc_log_start, a separate thread writes the log).
+ * Positions: mm from the array's bottom-left corner (one
  * tile: (120, 120) = tile centre), the mover's bottom-face centre. Angles: deg, R = Rz(yaw) Ry(pitch) Rx(roll).
  * Hall: chip order [By, Bx, Bz] per sensor, sensor-major within a tile.
  */
@@ -86,6 +87,13 @@ MLC_API int mlc_cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcT
 MLC_API int mlc_network_infer(MlcHandle* h, const float* in150, float* out8);
 
 MLC_API const char* mlc_last_error(MlcHandle* h);
+
+/* Logs every mlc_cycle from now on to a new file <dir>/<date>_<time>_<config>[_<trajectory program>].mlclog: times,
+ * Hall values, estimate, reference, controller and coil command (reader: python/maglevlog). The header holds the
+ * active stages and the text of the configs. trajectory_config: the planner's config the host uses (only noted in the
+ * log), NULL or "" = none. Never overwrites a file; creates dir. mlc_destroy closes the file. Not real-time.
+ * 0 = ok, -1 = error (message in err; the controller runs without log). */
+MLC_API int mlc_log_start(MlcHandle* h, const char* dir, const char* trajectory_config, char* err, int err_len);
 
 /* Reference from the host, used from the next mlc_cycle on: pose x, y, z (mm, info frame), roll, pitch, yaw (deg);
  * vel, acc: per s and s^2 (Euler angle rates), NULL = zero. Until the controller takes over (MLC_STATE_RAMP) the

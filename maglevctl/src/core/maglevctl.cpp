@@ -11,12 +11,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "core/config.hpp"
 #include "core/factory.hpp"
+#include "support/log/cycle_log.hpp"
 #include "support/network/network.hpp"
 #include "support/util/so3.hpp"
 
@@ -62,8 +65,21 @@ uint16_t angle_u16(float a)
 
 }  // namespace
 
+// cycle log (mlc_log_start): the fields of one record, in file order
+struct LogFields {
+    int cycle, t_ns, cycle_us, comp_us, est_us, ctrl_us, dropped, rc, state, m_counter, enabled_cycles;
+    int hall_raw, temps, statusflag, psu_ms;
+    int hall, pose_raw, pos, vel, omega, setpos, setvel, setacc, wrench, integral;
+    int d, q, phi, alphabeta, controlword;
+};
+
 struct MlcHandle {
     std::string err;
+    std::string config_path, overrides;
+    std::unique_ptr<CycleLog> log;         // nullptr: not logging
+    LogFields lf{};
+    uint64_t log_cycle = 0;
+    int64_t t_comp = 0, t_est = 0, t_ctrl = 0;   // end of compensation, pose estimation, controller + actuation (ns), 0 = not run
     Grid grid;
     MoverParams mp;
     Stages stages;
@@ -245,6 +261,7 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
     // 3. compensation: the command applied now is `out` as it came in
     float* hall = h->hall.data();
     st.compensation->compensate(in->hall_sens, out->d, out->q, out->phi, hall);
+    if (h->log) h->t_comp = monotonic_ns();
 
     // 4. pose and velocity
     if (!st.pose->update(hall, h->has_acting ? h->wrench_acting : nullptr, h->est, h->err)) {
@@ -252,6 +269,7 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
         h->state = MLC_STATE_ERROR;
         return -1;
     }
+    if (h->log) h->t_est = monotonic_ns();
     info->pos[0] = g.x_mm(h->est.p[0]);
     info->pos[1] = g.y_mm(h->est.p[1]);
     info->pos[2] = h->est.p[2] * 1000.f;
@@ -311,7 +329,54 @@ static int cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo
         }
     } else zero_current(h, out, enabled ? 1 : 0);
     info->m_counter = h->m_counter;
+    if (h->log) h->t_ctrl = monotonic_ns();
     return 0;
+}
+
+// the record of this cycle into the log's buffer (real-time: copies only)
+static void log_cycle(MlcHandle* h, const MlcTcInput* in, const MlcTcOutput* out, const MlcTcInfo* info, int rc, int64_t t0)
+{
+    CycleLog& l = *h->log;
+    const LogFields& f = h->lf;
+    const uint64_t k = h->log_cycle++;
+    if (!l.slot()) return;
+    const int64_t t1 = monotonic_ns();
+    const auto us = [](int64_t a, int64_t b) { return a && b ? (float)((double)(b - a) * 1e-3) : 0.f; };
+    l.put1<uint64_t>(f.cycle, k);
+    l.put1<int64_t>(f.t_ns, t0);
+    l.put1<float>(f.cycle_us, us(t0, t1));
+    l.put1<float>(f.comp_us, us(t0, h->t_comp));
+    l.put1<float>(f.est_us, us(h->t_comp, h->t_est));
+    l.put1<float>(f.ctrl_us, us(h->t_est, h->t_ctrl));
+    l.put1<uint32_t>(f.dropped, l.dropped());
+    l.put1<int32_t>(f.rc, rc);
+    l.put1<int32_t>(f.state, h->state);
+    l.put1<uint64_t>(f.m_counter, h->m_counter);
+    l.put1<uint64_t>(f.enabled_cycles, h->enabled_cycles);
+    l.put(f.hall_raw, in->hall_sens);
+    l.put(f.temps, in->temps);
+    l.put(f.statusflag, in->statusflag);
+    l.put(f.psu_ms, in->psu_input_time_to_shutdown_ms);
+    l.put(f.hall, h->hall.data());
+    float raw[6], wrench[6], integral[7];
+    const Vec6* p = h->t_est ? h->stages.pose->raw_pose() : nullptr;
+    for (int i = 0; i < 6; ++i) { raw[i] = p ? (float)(*p)[i] : NAN; wrench[i] = (float)h->wrench_prev[i]; }
+    h->stages.controller->integral(integral);
+    l.put(f.pose_raw, raw);
+    l.put(f.pos, info->pos);
+    l.put(f.vel, h->est.vel);
+    l.put(f.omega, h->est.omega);
+    l.put(f.setpos, h->setpos);
+    l.put(f.setvel, h->setvel);
+    l.put(f.setacc, h->setacc);
+    l.put(f.wrench, wrench);
+    l.put(f.integral, integral);
+    l.put(f.d, out->d);
+    l.put(f.q, out->q);
+    l.put(f.phi, out->phi);
+    l.put(f.alphabeta, out->alphabeta);
+    l.put(f.controlword, out->controlword);
+    l.commit();
 }
 
 // ── C API ────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -341,6 +406,8 @@ MLC_API MlcHandle* mlc_create_with(const char* config_path, const char* override
         if (err && err_len > 0) std::snprintf(err, (size_t)err_len, "%s", e.c_str());
         return nullptr;
     }
+    h->config_path = config_path;
+    h->overrides = overrides ? overrides : "";
     const int nt = h->grid.tiles();
     h->hall.resize(HALL_PER_TILE * nt);
     h->uv.resize(2 * COILS_PER_TILE * nt);
@@ -356,7 +423,12 @@ MLC_API int mlc_tiles(MlcHandle* h) { return h ? h->grid.tiles() : 0; }
 MLC_API int mlc_cycle(MlcHandle* h, const MlcTcInput* in, MlcTcOutput* out, MlcTcInfo* info)
 {
     if (!h || !in || !out || !info) return -1;
-    return cycle(h, in, out, info);
+    if (!h->log) return cycle(h, in, out, info);
+    const int64_t t0 = monotonic_ns();
+    h->t_comp = h->t_est = h->t_ctrl = 0;
+    const int rc = cycle(h, in, out, info);
+    log_cycle(h, in, out, info, rc, t0);
+    return rc;
 }
 
 // the pose estimation's network: the [estimator] network, or the template's start network ([network] file)
@@ -386,6 +458,80 @@ MLC_API int mlc_set_reference(MlcHandle* h, const float* pose, const float* vel,
         h->setacc[i] = acc ? acc[i] : 0.f;
     }
     return 0;
+}
+
+MLC_API int mlc_log_start(MlcHandle* h, const char* dir, const char* trajectory_config, char* err, int err_len)
+{
+    std::string e;
+    if (!h || !dir || !dir[0]) e = "no handle or folder";
+    else if (h->log) e = "already logging to " + h->log->path();
+    else {
+        std::unique_ptr<CycleLog> l(new CycleLog());
+        const int nt = h->grid.tiles(), nc = COILS_PER_TILE * nt, ns = HALL_PER_TILE * nt;
+        LogFields& f = h->lf;
+        f.cycle = l->field("cycle", "<u8", 1);
+        f.t_ns = l->field("t_ns", "<i8", 1);
+        f.cycle_us = l->field("cycle_us", "<f4", 1);
+        f.comp_us = l->field("comp_us", "<f4", 1);
+        f.est_us = l->field("est_us", "<f4", 1);
+        f.ctrl_us = l->field("ctrl_us", "<f4", 1);
+        f.dropped = l->field("dropped", "<u4", 1);
+        f.rc = l->field("rc", "<i4", 1);
+        f.state = l->field("state", "<i4", 1);
+        f.m_counter = l->field("m_counter", "<u8", 1);
+        f.enabled_cycles = l->field("enabled_cycles", "<u8", 1);
+        f.hall_raw = l->field("hall_raw", "<i2", ns);
+        f.temps = l->field("temps", "<i4", MLC_TEMPS_PER_TILE * nt);
+        f.statusflag = l->field("statusflag", "<i4", nt);
+        f.psu_ms = l->field("psu_ms", "<f4", nt);
+        f.hall = l->field("hall", "<f4", ns);
+        f.pose_raw = l->field("pose_raw", "<f4", 6);
+        f.pos = l->field("pos", "<f4", 6);
+        f.vel = l->field("vel", "<f4", 3);
+        f.omega = l->field("omega", "<f4", 3);
+        f.setpos = l->field("setpos", "<f4", 6);
+        f.setvel = l->field("setvel", "<f4", 6);
+        f.setacc = l->field("setacc", "<f4", 6);
+        f.wrench = l->field("wrench", "<f4", 6);
+        f.integral = l->field("integral", "<f4", 7);
+        f.d = l->field("d", "<i2", nc);
+        f.q = l->field("q", "<i2", nc);
+        f.phi = l->field("phi", "<u2", nc);
+        f.alphabeta = l->field("alphabeta", "<i4", 2 * nc);
+        f.controlword = l->field("controlword", "<i4", nt);
+        // what is active: file name <config>[_<program>], header: stages, config texts
+        const auto text = [](const std::string& path) { std::ostringstream s; s << std::ifstream(path).rdbuf(); return s.str(); };
+        const auto stem = [](const std::string& path) {
+            const std::string n = path.substr(path.find_last_of('/') + 1);
+            return n.substr(0, n.rfind('.'));
+        };
+        const auto item = [](const char* key, const std::string& v) { return std::string("\"") + key + "\": \"" + json_escape(v) + "\""; };
+        Config c, tc;
+        c.load(h->config_path);
+        c.parse(h->overrides);
+        const std::string estimator = c.str("estimator.name", "template");
+        const bool closed = estimator == "template";
+        std::string sensors = closed ? "own" : c.str("sensors.name", "tile_window");
+        if (sensors == "nearest") sensors += " " + c.str("sensors.count", "24");
+        const std::string network = c.path(closed ? "network.file" : "estimator.network");
+        const std::string active = "{" + item("estimator", estimator) + ", " + item("network", network) + ", " +
+            item("backend", network.empty() ? "" : c.str(closed ? "network.backend" : "estimator.backend", "tensorrt")) + ", " +
+            item("sensors", sensors) + ", " + item("filter", closed ? "own" : c.str("filter.name", "")) + ", " +
+            item("compensation", c.str("compensation.name", "stator_cascade")) + ", " +
+            item("controller", c.str("controller.name", "pid")) + ", " + item("feedforward", c.str("feedforward.name", "none")) + "}";
+        const std::string traj = trajectory_config ? trajectory_config : "";
+        std::string program, label = stem(h->config_path);
+        if (!traj.empty() && tc.load(traj)) program = tc.path("program.file");
+        if (!program.empty()) label += "_" + stem(program);
+        const std::string extra = item("version", MLC_VERSION) + ", \"tiles\": " + std::to_string(nt) + ", \"active\": " + active + ", " +
+            item("config", h->config_path) + ", " + item("config_text", text(h->config_path)) + ", " +
+            item("overrides", h->overrides) + ", " + item("trajectory", traj) + ", " +
+            item("trajectory_text", traj.empty() ? "" : text(traj)) + ", " + item("program", program) + ", " +
+            item("program_text", program.empty() ? "" : text(program));
+        if (l->open(dir, label, extra, e)) { h->log_cycle = 0; h->log = std::move(l); return 0; }
+    }
+    if (err && err_len > 0) std::snprintf(err, (size_t)err_len, "%s", e.c_str());
+    return -1;
 }
 
 MLC_API int mlc_state(MlcHandle* h) { return h ? h->state : MLC_STATE_ERROR; }

@@ -79,6 +79,8 @@ public:
     virtual bool ready() const = 0;
     // The pose network, for mlc_network_infer; nullptr if there is none.
     virtual Network* network() = 0;
+    // For the cycle log: this cycle's pose before the filter (mm, deg, info frame); nullptr if there is none.
+    virtual const Vec6* raw_pose() const { return nullptr; }
 };
 
 // Which sensors a pose estimator uses, for a mover near a position.
@@ -127,6 +129,9 @@ public:
     virtual void step(const Estimate& e, const Reference& r, float* wrench) = 0;
     // Velocity-loop bandwidth per axis x, y, z, roll, pitch, yaw (rad/s), for the filter design. After configure().
     virtual void velocity_bandwidth(double* rad_s) const = 0;
+    // For the cycle log: the integrators (m/s^2, rad/s^2): x, y, z, roll, pitch, yaw, and the PID's separate one about
+    // the mover's z axis (0 for others).
+    virtual void integral(float* out7) const { for (int i = 0; i < 7; ++i) out7[i] = 0.f; }
 };
 
 // Reference -> wrench added to the controller's (same frame and units).
